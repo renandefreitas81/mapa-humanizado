@@ -7,10 +7,10 @@ class ErroLeitura(Exception):
     """Problema no arquivo que a pessoa consegue entender e resolver."""
 
 
-def ler(caminho, nome, pagina=None):
+def ler(caminho, nome, pagina=None, ocr=None):
     ext = nome.lower().rsplit(".", 1)[-1]
     if ext == "pdf":
-        return ler_pdf(caminho, pagina)
+        return ler_pdf(caminho, pagina, ocr)
     if ext == "dxf":
         return ler_dxf(caminho)
     if ext == "dwg":
@@ -67,17 +67,40 @@ def _juntar_caracteres(chars, altura):
     return textos
 
 
-def ler_pdf(caminho, pagina=None):
-    import pdfplumber
+def ler_pdf(caminho, pagina=None, ocr=None):
+    """Qualquer PDF que abre é aceito. Sem linhas de desenho, a análise usa a imagem da página."""
+    import pypdfium2 as pdfium
 
     try:
-        pdf = pdfplumber.open(caminho)
+        pdf = pdfium.PdfDocument(str(caminho))
     except Exception as e:
-        raise ErroLeitura("Não consegui abrir este PDF. Confira se ele não está protegido por senha.") from e
-    with pdf:
-        total = len(pdf.pages)
+        if "assword" in str(e):
+            raise ErroLeitura("Este PDF tem senha. Salve uma cópia sem senha e envie de novo.") from e
+        raise ErroLeitura("Não consegui abrir este PDF. O arquivo parece estar incompleto ou danificado.") from e
+    try:
+        total = len(pdf)
         if pagina and not 1 <= pagina <= total:
             raise ErroLeitura(f"Este PDF tem {total} página(s).")
+        tam = {i: pdf[i].get_size() for i in range(total)[:300]}
+    finally:
+        pdf.close()
+    vet = None
+    try:
+        vet = _vetores(caminho, pagina, total)
+    except Exception:
+        pass  # PDF fora do padrão: segue pela imagem
+    if vet:
+        n = vet["pagina"]
+    else:
+        n = pagina or max(tam, key=lambda i: (round(tam[i][0] * tam[i][1]), -i)) + 1
+        vet = dict(linhas={}, textos=[], w=tam[n - 1][0], h=tam[n - 1][1])
+    return dict(vet, unidade_m=None, ponto_mm=25.4 / 72, pagina=n, paginas=total, caminho=str(caminho), ocr=ocr)
+
+
+def _vetores(caminho, pagina, total):
+    import pdfplumber
+
+    with pdfplumber.open(caminho) as pdf:
         # sem página escolhida, usa a que tem mais desenho entre as primeiras
         indices = [pagina - 1] if pagina else range(min(total, 8))
         pag = max((pdf.pages[i] for i in indices),
@@ -99,12 +122,10 @@ def ler_pdf(caminho, pagina=None):
             else:
                 continue
             linhas[estilo].append(pts)
-        textos = _juntar_caracteres(pag.chars, float(pag.height))
-        if sum(map(len, linhas.values())) < 8:
-            raise ErroLeitura("Este PDF parece ser uma foto ou digitalização. Peça ao engenheiro o PDF gerado "
-                              "direto do AutoCAD, ou o arquivo DXF.")
-        return dict(w=float(pag.width), h=float(pag.height), linhas=dict(linhas), textos=textos,
-                    unidade_m=None, ponto_mm=25.4 / 72, pagina=pag.page_number, paginas=total)
+        if sum(map(len, linhas.values())) < 8 and not pagina:
+            return None
+        return dict(w=float(pag.width), h=float(pag.height), linhas=dict(linhas),
+                    textos=_juntar_caracteres(pag.chars, float(pag.height)), pagina=pag.page_number)
 
 
 def ler_dxf(caminho):

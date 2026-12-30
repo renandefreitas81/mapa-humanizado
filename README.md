@@ -1,6 +1,6 @@
 # Mapa Humanizado
 
-Recebe a planta 2D de um loteamento (PDF vetorial ou DXF) e devolve um mapa humanizado em PDF ou PNG, pronto para apresentar a clientes.
+Recebe a planta 2D de um loteamento (qualquer PDF, inclusive digitalizado, ou DXF) e devolve um mapa humanizado em PDF ou PNG, pronto para apresentar a clientes.
 
 ## Como funciona
 
@@ -13,15 +13,15 @@ Números, medidas e áreas são copiados como estão no projeto. Área calculada
 
 ## Limites atuais
 
-- PDF digitalizado ou foto não é lido, porque não tem linhas vetoriais.
+- PDF digitalizado é lido por OCR e sempre exige conferência: números podem sair errados ou em branco. Medida que não bate com o desenho fica escondida até alguém confirmar.
+- Se as letras do PDF foram convertidas em desenho (fontes SHX), os textos também passam pelo OCR. O DXF é mais seguro.
 - DWG precisa ser salvo como DXF ou exportado em PDF.
-- Se as letras do PDF foram convertidas em desenho (fontes SHX), os números precisam ser digitados na tela. O DXF evita isso.
 - Ruas são desenhadas a partir do espaço entre quadras e dos nomes de rua. A largura é ilustrativa.
 
 ## Rodar
 
 ```sh
-pip install -r requirements-dev.txt   # também precisa da biblioteca cairo e da fonte Open Sans
+pip install -r requirements-dev.txt   # também precisa da biblioteca cairo, do Tesseract com português e da fonte Open Sans
 uvicorn app.main:app --reload
 pytest
 ```

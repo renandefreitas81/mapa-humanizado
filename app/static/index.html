@@ -29,6 +29,7 @@ button,.botao{min-height:44px;padding:9px 16px;border:1px solid var(--linha);bor
 #ocupado{position:absolute;left:12px;top:12px;background:var(--tinta);color:#fff;border-radius:8px;padding:7px 13px;font-size:14px}
 aside{background:var(--painel);overflow:auto;padding:16px 18px 36px;border-left:1px solid var(--linha)}
 aside h2{font-size:17px;margin:0 0 10px}section{padding:16px 0;border-top:1px solid var(--linha)}section:first-child{border:0;padding-top:0}
+#vista{position:absolute;right:12px;top:12px}
 .par{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 label.campo{display:block;font-size:14px;color:var(--suave);margin-bottom:10px}
 .campo input,.campo select,.campo textarea{display:block;width:100%;min-height:44px;margin-top:3px;padding:8px 10px;border:1px solid #bcc6bd;border-radius:8px;background:#fff;color:var(--tinta);font-size:16px}
@@ -44,24 +45,29 @@ summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;align-items:
 <main id="envio">
   <h1>Da planta do engenheiro ao mapa que vende</h1>
   <p>Envie o projeto do loteamento em 2D. Números, medidas e áreas são copiados do projeto, e você confere tudo antes de baixar.</p>
-  <label id="solta"><input type="file" id="arquivo" accept=".pdf,.dxf,.dwg"><b id="rotulo">Escolher planta</b><span>PDF gerado no AutoCAD ou DXF, até 40 MB</span></label>
+  <label id="solta"><input type="file" id="arquivo" accept=".pdf,.dxf,.dwg"><b id="rotulo">Escolher planta</b><span>Qualquer PDF, inclusive digitalizado, ou DXF. Até 40 MB</span></label>
   <label class="campo" style="margin-top:16px">Página do PDF (deixe vazio para escolher sozinho)<input id="pagina" type="number" min="1" inputmode="numeric"></label>
   <div class="erro" id="erroEnvio" role="alert"></div>
 </main>
 <div id="editor" hidden>
   <div id="palco"><div id="mapa"></div><div id="ocupado" role="status" hidden>Atualizando…</div>
-    <div id="zoom"><button aria-label="Afastar" data-z=".75">−</button><button aria-label="Aproximar" data-z="1.35">+</button><button data-z="0">Ver tudo</button></div></div>
+    <button id="vista" aria-pressed="false" hidden>Ver original</button><div id="zoom"><button aria-label="Afastar" data-z=".75">−</button><button aria-label="Aproximar" data-z="1.35">+</button><button data-z="0">Ver tudo</button></div></div>
   <aside>
     <section id="secFace" hidden><h2 id="tituloFace"></h2>
       <form id="formFace">
         <label class="campo">O que é<select name="tipo"><option value="lote">Lote</option><option value="verde">Área verde</option><option value="lazer">Lazer</option><option value="institucional">Institucional</option><option value="agua">Água</option><option value="via">Rua</option><option value="outro">Outra área</option><option value="ignorar">Não mostrar</option></select></label>
         <div class="par soLote"><label class="campo">Lote<input name="numero" maxlength="8"></label><label class="campo">Quadra<input name="quadra" maxlength="8"></label></div>
+        <label class="marca soLote" style="margin:-6px 0 8px"><input type="checkbox" name="toda_quadra">Usar esta quadra em todos os lotes encostados</label>
         <label class="campo soArea">Nome no mapa<input name="nome" maxlength="60"></label>
         <label class="campo">Área em m²<input name="area" inputmode="decimal" maxlength="16" pattern="(\d[\d.,]*)?"></label>
         <p class="nota" id="calcFace"></p>
         <div class="par"><button type="button" id="fecharFace">Cancelar</button><button class="forte">Salvar área</button></div>
+        <div class="par" style="margin-top:10px"><button type="button" id="juntar">Juntar com outra área</button><button type="button" id="dividir">Dividir ao meio</button></div>
       </form></section>
-    <section><h2 id="contagem"></h2><p class="nota">Toque em uma área do mapa para corrigir. Toque em uma medida para esconder ou mostrar.</p><ul id="avisos"></ul></section>
+    <section id="secTexto" hidden><h2>Texto do projeto</h2><form id="formTexto"><label class="campo">Medida ou nome da rua<input name="t" maxlength="60" required></label>
+      <label class="marca"><input type="checkbox" name="mostrar">Mostrar no mapa</label>
+      <div class="par"><button type="button" id="fecharTexto">Cancelar</button><button class="forte">Salvar texto</button></div></form></section>
+    <section><h2 id="contagem"></h2><p class="nota">Toque em uma área do mapa para corrigir. Toque em uma medida ou nome de rua para corrigir ou esconder.</p><ul id="avisos"></ul></section>
     <section><h2>Apresentação</h2><form id="formConfig">
       <label class="campo">Nome do empreendimento<input name="titulo" maxlength="80"></label>
       <label class="campo">Cidade ou endereço<input name="local" maxlength="80"></label>
@@ -78,37 +84,43 @@ summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;align-items:
   </aside>
 </div>
 <script>
-const $=s=>document.querySelector(s),L=1684,A=1190;let P=null,sel=null,v={x:0,y:0,k:1},fila=0;
+const $=s=>document.querySelector(s),L=1684,A=1190;let P=null,sel=null,txt=null,juntando=null,original=false,v={x:0,y:0,k:1},fila=0;
 async function api(url,op={}){let r;try{r=await fetch(url,op)}catch{throw Error("Sem conexão com o servidor. Tente de novo.")}
   const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(typeof j.detail=="string"?j.detail:"Não consegui salvar. Confira os campos e tente de novo.");return j}
 const put=(u,b)=>api(`/api/projetos/${P.id}/${u}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined});
 async function mudar(u,b){$("#erroEdit").textContent="";$("#ocupado").hidden=false;fila++;try{P=await put(u,b);await pintar();return true}catch(e){$("#erroEdit").textContent=e.message;$("#erroEdit").scrollIntoView({block:"nearest"});return false}finally{if(!--fila)$("#ocupado").hidden=true}}
 async function enviar(f){if(!f)return;const d=new FormData();d.append("arquivo",f);if($("#pagina").value)d.append("pagina",$("#pagina").value);
-  $("#erroEnvio").textContent="";$("#rotulo").textContent="Lendo a planta…";$("#arquivo").disabled=true;
+  $("#erroEnvio").textContent="";$("#rotulo").textContent="Lendo a planta… Se for digitalizada, pode levar alguns minutos";$("#arquivo").disabled=true;
   try{P=await api("/api/projetos",{method:"POST",body:d});location.hash=P.id;await entrar()}catch(e){$("#erroEnvio").textContent=e.message}
   finally{$("#rotulo").textContent="Escolher planta";$("#arquivo").disabled=false;$("#arquivo").value=""}}
-async function entrar(){$("#envio").hidden=true;$("#editor").hidden=false;fechar();const c=$("#formConfig");for(const e of c.elements)if(e.name)e.type=="checkbox"?e.checked=P.config[e.name]:e.value=P.config[e.name]??"";
+async function entrar(){$("#envio").hidden=true;$("#editor").hidden=false;original=false;$("#vista").textContent="Ver original";$("#vista").hidden=!P.tem_original;fechar();const c=$("#formConfig");for(const e of c.elements)if(e.name)e.type=="checkbox"?e.checked=P.config[e.name]:e.value=P.config[e.name]??"";
   $("#bPdf").href=`/api/projetos/${P.id}/mapa.pdf`;$("#bPng").href=`/api/projetos/${P.id}/mapa.png`;await pintar();tudo()}
-async function pintar(){const r=await fetch(`/api/projetos/${P.id}/mapa.svg?edicao=true`);if(!r.ok)throw Error("Não consegui desenhar o mapa.");$("#mapa").innerHTML=await r.text();marcar();
+async function pintar(){const r=await fetch(`/api/projetos/${P.id}/mapa.svg?edicao=true&original=${original}`);if(!r.ok)throw Error("Não consegui desenhar o mapa.");$("#mapa").innerHTML=await r.text();marcar();
   const q=P.resumo;$("#contagem").textContent=`${q.lotes} ${q.lotes==1?"lote":"lotes"}${q.quadras?` em ${q.quadras} ${q.quadras==1?"quadra":"quadras"}`:""}`;
   $("#avisos").replaceChildren(...P.avisos.map(a=>{const li=document.createElement("li"),b=document.createElement("button");b.type="button";b.textContent=a.texto;b.disabled=a.id==null;b.onclick=()=>abrirFace(a.id,true);li.append(b);return li}));
   if(!P.avisos.length)$("#avisos").innerHTML='<p class="ok">Nenhuma diferença encontrada. Compare com o projeto antes de divulgar.</p>';
-  $("#estilos").replaceChildren(...P.estilos.slice(0,40).map(e=>{const l=document.createElement("label"),i=document.createElement("input");l.className="marca";i.type="checkbox";i.value=e.nome;i.checked=e.usado;l.append(i,`${e.nome} (${e.linhas})`);return l}))}
+  $("#estilos").replaceChildren(...P.estilos.slice(0,40).map(e=>{const l=document.createElement("label"),i=document.createElement("input");l.className="marca";i.type="checkbox";i.value=e.nome;i.checked=e.usado;if(e.linhas==null){i.type="radio";i.name="estilo"}l.append(i,e.linhas==null?e.nome:`${e.nome} (${e.linhas})`);return l}))}
 function marcar(){document.querySelectorAll(".face.sel").forEach(e=>e.classList.remove("sel"));if(sel!=null)$(`.face[data-id="${sel}"]`)?.classList.add("sel")}
-function campos(){const t=$("#formFace").tipo.value;$(".soLote").hidden=t!="lote";$(".soArea").hidden=["lote","via","ignorar"].includes(t)}
-function abrirFace(id,ir){const f=P.faces[id];if(!f)return;sel=id;const F=$("#formFace");for(const c of["tipo","numero","quadra","nome","area"])F[c].value=f[c];if(f.tipo=="ignorar")F.tipo.value="lote";
+function campos(){const t=$("#formFace").tipo.value;document.querySelectorAll(".soLote").forEach(e=>e.hidden=t!="lote");$(".soArea").hidden=["lote","via","ignorar"].includes(t)}
+function abrirFace(id,ir){const f=P.faces[id];if(!f)return;fecharTexto();sel=id;const F=$("#formFace");F.toda_quadra.checked=false;for(const c of["tipo","numero","quadra","nome","area"])F[c].value=f[c];if(f.tipo=="ignorar")F.tipo.value="lote";
   $("#tituloFace").textContent=f.tipo=="lote"?`Lote ${f.numero||"sem número"}${f.quadra?`, quadra ${f.quadra}`:""}`:f.nome||"Área sem identificação";
   $("#calcFace").textContent=f.area_calc?`Pelo desenho: ${f.area_calc.toLocaleString("pt-BR",{minimumFractionDigits:2})} m²`:"";
   campos();$("#secFace").hidden=false;$("aside").scrollTop=0;marcar();
   if(ir){const b=$(`.face[data-id="${id}"]`).getBBox(),p=$("#palco");v.k=Math.min(3,p.clientWidth/(b.width*5));v.x=p.clientWidth/2-(b.x+b.width/2)*v.k;v.y=p.clientHeight/2-(b.y+b.height/2)*v.k;mover()}}
-function fechar(){sel=null;$("#secFace").hidden=true;marcar()}
+function fechar(){sel=null;juntando=null;$("#juntar").textContent="Juntar com outra área";$("#secFace").hidden=true;fecharTexto();marcar()}
+function fecharTexto(){txt=null;$("#secTexto").hidden=true}
+function abrirTexto(id){const t=P.textos.find(t=>t.id==id);if(!t)return;fechar();txt=id;$("#formTexto").t.value=t.t;$("#formTexto").mostrar.checked=!t.oculto||t.duvida;$("#secTexto").hidden=false;$("aside").scrollTop=0}
+$("#fecharTexto").onclick=fecharTexto;$("#formTexto").onsubmit=async e=>{e.preventDefault();if(await mudar(`textos/${txt}`,{t:e.target.t.value,oculto:!e.target.mostrar.checked}))fecharTexto()};
+$("#juntar").onclick=()=>{juntando=juntando==null?sel:null;$("#juntar").textContent=juntando==null?"Juntar com outra área":"Toque na outra área do mapa (ou aqui para cancelar)"};
+$("#dividir").onclick=async()=>{const a=sel;if(await mudar(`faces/${a}/dividir`)){fechar();abrirFace(a)}};
+$("#vista").onclick=async()=>{original=!original;$("#vista").textContent=original?"Ver mapa":"Ver original";$("#vista").setAttribute("aria-pressed",original);$("#ocupado").hidden=false;try{await pintar()}catch(e){$("#erroEdit").textContent=e.message}$("#ocupado").hidden=true};
 const mover=()=>$("#mapa").style.transform=`translate(${v.x}px,${v.y}px) scale(${v.k})`;
 function tudo(){const p=$("#palco");v.k=Math.min(p.clientWidth/L,p.clientHeight/A)*.97;v.x=(p.clientWidth-L*v.k)/2;v.y=(p.clientHeight-A*v.k)/2;mover()}
 function zoom(z,x,y){const k=Math.min(8,Math.max(.12,v.k*z));v.x=x-(x-v.x)*k/v.k;v.y=y-(y-v.y)*k/v.k;v.k=k;mover()}
 $("#zoom").onclick=e=>{const z=+e.target.dataset.z,p=$("#palco");if(e.target.dataset.z==null)return;z?zoom(z,p.clientWidth/2,p.clientHeight/2):tudo()};
 const palco=$("#palco"),dedos=new Map();let andou=0;
 palco.addEventListener("wheel",e=>{e.preventDefault();const r=palco.getBoundingClientRect();zoom(Math.exp(-e.deltaY*.0015),e.clientX-r.left,e.clientY-r.top)},{passive:false});
-palco.addEventListener("pointerdown",e=>{if(e.target.closest("#zoom"))return;if(!dedos.size)andou=0;dedos.set(e.pointerId,e)});
+palco.addEventListener("pointerdown",e=>{if(e.target.closest("button"))return;if(!dedos.size)andou=0;dedos.set(e.pointerId,e)});
 addEventListener("pointermove",e=>{const a=dedos.get(e.pointerId);if(!a)return;const r=palco.getBoundingClientRect();
   if(dedos.size==1){v.x+=e.clientX-a.clientX;v.y+=e.clientY-a.clientY;mover()}
   else{const o=[...dedos.values()].find(d=>d.pointerId!=e.pointerId),d=(p,q)=>Math.hypot(p.clientX-q.clientX,p.clientY-q.clientY);zoom(d(e,o)/Math.max(d(a,o),1),(e.clientX+o.clientX)/2-r.left,(e.clientY+o.clientY)/2-r.top);andou+=9}
@@ -116,9 +128,10 @@ addEventListener("pointermove",e=>{const a=dedos.get(e.pointerId);if(!a)return;c
 addEventListener("pointercancel",e=>dedos.delete(e.pointerId));
 addEventListener("pointerup",e=>{if(!dedos.delete(e.pointerId)||andou>8||dedos.size)return;
   const els=document.elementsFromPoint(e.clientX,e.clientY),t=els.find(x=>x.dataset?.texto),f=els.find(x=>x.classList?.contains("face"));
-  if(t)mudar(`textos/${t.dataset.texto}/alternar`);else if(f)abrirFace(+f.dataset.id);else fechar()});
+  if(juntando!=null&&f){const a=juntando;mudar(`faces/${a}/juntar/${f.dataset.id}`).then(ok=>{if(ok){fechar();abrirFace(a)}else{juntando=null;$("#juntar").textContent="Juntar com outra área"}});return}
+  if(t&&!original)abrirTexto(+t.dataset.texto);else if(f)abrirFace(+f.dataset.id);else fechar()});
 $("#formFace").tipo.onchange=campos;$("#fecharFace").onclick=fechar;
-$("#formFace").onsubmit=async e=>{e.preventDefault();const F=e.target,b={};for(const c of["tipo","numero","quadra","nome","area"])b[c]=F[c].value;if(await mudar(`faces/${sel}`,b))fechar()};
+$("#formFace").onsubmit=async e=>{e.preventDefault();const F=e.target,b={};for(const c of["tipo","numero","quadra","nome","area"])b[c]=F[c].value;b.toda_quadra=F.tipo.value=="lote"&&F.toda_quadra.checked;if(await mudar(`faces/${sel}`,b))fechar()};
 let espera;$("#formConfig").oninput=()=>{clearTimeout(espera);espera=setTimeout(salvarConfig,500)};$("#formConfig").onsubmit=e=>e.preventDefault();
 async function salvarConfig(){clearTimeout(espera);espera=null;const b={};for(const e of $("#formConfig").elements)if(e.name)b[e.name]=e.type=="checkbox"?e.checked:e.name=="norte"?(e.value===""?null:+e.value):e.value;return mudar("config",b)}
 for(const b of["#bPdf","#bPng"])$(b).onclick=async e=>{if(!espera)return;e.preventDefault();const u=e.currentTarget.href;if(await salvarConfig())location.href=u};

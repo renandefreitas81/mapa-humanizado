@@ -84,12 +84,12 @@ def resumo(proj):
                 calculadas=sum(1 for f in lotes if not f["area"] and f["area_calc"]))
 
 
-def svg(proj, edicao=False):
+def svg(proj, edicao=False, original=None):
     cfg = proj["config"]
     cor = PALETAS.get(cfg["paleta"], PALETAS["natural"])
     larg_mapa = L - PAINEL - MARGEM * 2.5
     alt_mapa = A - MARGEM * 2
-    ativos = [f for f in proj["faces"] if f["tipo"] != "ignorar"]
+    ativos = [f for f in proj["faces"] if f["tipo"] not in ("ignorar", "juntada")]
     orig = {f["id"]: poligono(f) for f in proj["faces"]}
     base = [orig[f["id"]] for f in ativos] or [box(0, 0, proj["w"], proj["h"])]
     x0, y0, x1, y1 = unary_union(base).bounds
@@ -199,7 +199,7 @@ def svg(proj, edicao=False):
                 marca += ' opacity=".25" text-decoration="line-through"'
             escritos.append(_texto(x, y, t["t"], tam, cor["texto"], 500, ang, extra=marca))
         elif t["tipo"] == "rua" and not t["oculto"]:
-            escrever(x, y, t["t"], max(min(t["size"] * k * 1.05, 19), 9), "#fff", 700, ang=ang, halo="#55585e")
+            escrever(x, y, t["t"], max(min(t["size"] * k * 1.05, 19), 9), "#fff", 700, ang=ang, halo="#55585e", extra=marca)
         elif t["tipo"] == "quadra" and not t["oculto"]:
             tam = max(min(t["size"] * k * .8, 14), 8)
             nome = f"QUADRA {t['valor']}"
@@ -217,8 +217,10 @@ def svg(proj, edicao=False):
                 continue
             s.append(_arvores(regiao.difference(proibido) if proibido else regiao, sorte, dens, lim))
     s += escritos
+    if original:
+        s.append(f'<image href="{original}" x="{dx:.1f}" y="{dy:.1f}" width="{proj["w"] * k:.1f}" height="{proj["h"] * k:.1f}" preserveAspectRatio="none"/>')
     if edicao:
-        for f in sorted(proj["faces"], key=lambda f: -geo[f["id"]].area):
+        for f in sorted((f for f in proj["faces"] if f["tipo"] != "juntada"), key=lambda f: -geo[f["id"]].area):
             s.append(f'<path class="face" data-id="{f["id"]}" d="{_d(geo[f["id"]])}" fill="#fff" fill-opacity="0" fill-rule="evenodd"/>')
     s.append("</g>")
     s.append(_painel(proj, cor, k, L - PAINEL - MARGEM * .8))

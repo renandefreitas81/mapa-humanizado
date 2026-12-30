@@ -12,15 +12,18 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
+from shapely.geometry import Point
 
 from . import desenho
-from .analise import analisar, conferir
+from .analise import analisar, conferir, dividir, juntar, poligono, vizinhos
 from .leitura import ErroLeitura, ler
+from .imagem import desenhar_pagina
 
 DADOS = Path(os.environ.get("PASTA_DADOS", "dados"))
 SENHA = os.environ.get("SENHA_ACESSO", "")
 LIMITE = 40 * 1024 * 1024
 trava = threading.Lock()
+leitura_unica = threading.Semaphore(1)  # OCR ocupa bastante memória
 basico = HTTPBasic(auto_error=False)
 
 
@@ -55,7 +58,8 @@ def gravar(pid, proj):
 
 def resposta(pid, proj):
     return dict(id=pid, arquivo=proj["arquivo"], pagina=proj["pagina"], paginas=proj["paginas"], config=proj["config"],
-                escala_origem=proj["escala_origem"], estilos=proj["estilos"], resumo=desenho.resumo(proj), avisos=conferir(proj),
+                escala_origem=proj["escala_origem"], estilos=proj["estilos"], digitalizado=proj.get("digitalizado", False),
+                tem_original=(DADOS / pid / "original.pdf").exists(), resumo=desenho.resumo(proj), avisos=conferir(proj),
                 faces=[{c: f[c] for c in ("id", "tipo", "numero", "quadra", "area", "area_calc", "nome")} for f in proj["faces"]],
                 textos=[t for t in proj["textos"] if t["tipo"] in ("medida", "rua")])
 
@@ -84,7 +88,8 @@ def criar(arquivo: UploadFile = File(), pagina: int | None = Form(None)):
     original = DADOS / pid / f"original.{ext}"
     original.write_bytes(conteudo)
     try:
-        proj = analisar(ler(original, nome, pagina))
+        with leitura_unica:
+            proj = analisar(ler(original, nome, pagina))
     except Exception:
         original.unlink()
         (DADOS / pid).rmdir()
@@ -106,6 +111,12 @@ class MudaFace(BaseModel):
     quadra: str = Field("", max_length=8)
     area: str = Field("", max_length=16, pattern=r"^(\d[\d.,]*)?$")
     nome: str = Field("", max_length=60)
+    toda_quadra: bool = False
+
+
+class MudaTexto(BaseModel):
+    t: str = Field(min_length=1, max_length=60)
+    oculto: bool = False
 
 
 class Config(BaseModel):
@@ -131,24 +142,66 @@ def mudar_face(pid: str, fid: int, m: MudaFace):
         if not 0 <= fid < len(proj["faces"]):
             raise HTTPException(404, "Área não encontrada.")
         f = proj["faces"][fid]
-        novo = {c: v.strip() if isinstance(v, str) else v for c, v in m.model_dump().items()}
+        novo = {c: v.strip() if isinstance(v, str) else v for c, v in m.model_dump(exclude={"toda_quadra"}).items()}
         if novo["area"] != f["area"]:
             novo["area_origem"] = "informada" if novo["area"] else ""
         f.update(novo, aviso="")
+        if m.toda_quadra and f["tipo"] == "lote":
+            for v in vizinhos(proj, fid):
+                v["quadra"] = f["quadra"]
+            # o rótulo desenhado no mapa acompanha a correção
+            for t in proj["textos"]:
+                if t["tipo"] == "quadra" and any(poligono(v).distance(Point(t["x"], t["y"])) < 1 for v in vizinhos(proj, fid)):
+                    t["valor"] = f["quadra"] or t["valor"]
         gravar(pid, proj)
     return resposta(pid, proj)
 
 
-@app.put("/api/projetos/{pid}/textos/{tid}/alternar", dependencies=[Depends(acesso)])
-def alternar_texto(pid: str, tid: int):
+@app.put("/api/projetos/{pid}/textos/{tid}", dependencies=[Depends(acesso)])
+def mudar_texto(pid: str, tid: int, m: MudaTexto):
     with trava:
         proj = abrir(pid)
         t = next((t for t in proj["textos"] if t["id"] == tid), None)
         if not t:
             raise HTTPException(404, "Texto não encontrado.")
-        t["oculto"] = not t["oculto"]
+        t.update(t=m.t.strip(), oculto=m.oculto, duvida=False)
         gravar(pid, proj)
     return resposta(pid, proj)
+
+
+@app.put("/api/projetos/{pid}/faces/{fid}/juntar/{outra}", dependencies=[Depends(acesso)])
+def juntar_faces(pid: str, fid: int, outra: int):
+    with trava:
+        proj = abrir(pid)
+        if not (0 <= fid < len(proj["faces"]) and 0 <= outra < len(proj["faces"])):
+            raise HTTPException(404, "Área não encontrada.")
+        juntar(proj, fid, outra)
+        gravar(pid, proj)
+    return resposta(pid, proj)
+
+
+@app.put("/api/projetos/{pid}/faces/{fid}/dividir", dependencies=[Depends(acesso)])
+def dividir_face(pid: str, fid: int):
+    with trava:
+        proj = abrir(pid)
+        if not 0 <= fid < len(proj["faces"]):
+            raise HTTPException(404, "Área não encontrada.")
+        dividir(proj, fid)
+        gravar(pid, proj)
+    return resposta(pid, proj)
+
+
+@app.get("/api/projetos/{pid}/original.jpg", dependencies=[Depends(acesso)])
+def original_jpg(pid: str):
+    import cv2
+    destino = pasta(pid) / "original.jpg"
+    if not destino.exists():
+        pdf = pasta(pid) / "original.pdf"
+        if not pdf.exists():
+            raise HTTPException(404, "Só PDFs têm visualização do original.")
+        rgb, _ = desenhar_pagina(pdf, abrir(pid)["pagina"], 3400)
+        cv2.imwrite(str(destino), rgb[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return FileResponse(destino, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.put("/api/projetos/{pid}/config", dependencies=[Depends(acesso)])
@@ -164,8 +217,9 @@ def mudar_config(pid: str, c: Config):
 def mudar_estilos(pid: str, e: Estilos):
     """Refaz a leitura com outras linhas do projeto. As correções manuais recomeçam."""
     antigo = abrir(pid)
-    original = next(pasta(pid).glob("original.*"))
-    novo = analisar(ler(original, original.name, antigo["pagina"]), e.nomes)
+    original = next(p for p in pasta(pid).glob("original.*") if p.suffix != ".jpg")
+    with leitura_unica:
+        novo = analisar(ler(original, original.name, antigo["pagina"], antigo.get("ocr")), e.nomes)
     novo.update(arquivo=antigo["arquivo"], config=antigo["config"])
     with trava:
         gravar(pid, novo)
@@ -173,10 +227,10 @@ def mudar_estilos(pid: str, e: Estilos):
 
 
 @app.get("/api/projetos/{pid}/mapa.{formato}", dependencies=[Depends(acesso)])
-def mapa(pid: str, formato: Literal["svg", "pdf", "png"], edicao: bool = False):
+def mapa(pid: str, formato: Literal["svg", "pdf", "png"], edicao: bool = False, original: bool = False):
     proj = abrir(pid)
     if formato == "svg":
-        return Response(desenho.svg(proj, edicao), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+        return Response(desenho.svg(proj, edicao, f"/api/projetos/{pid}/original.jpg" if original else None), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
     base = re.sub(r"[^a-z0-9]+", "-", desenho.limpo(proj["config"]["titulo"] or "mapa").lower()).strip("-") or "mapa"
     corpo, tipo = (desenho.pdf(proj), "application/pdf") if formato == "pdf" else (desenho.png(proj), "image/png")
     return Response(corpo, media_type=tipo, headers={"Content-Disposition": f'attachment; filename="{base}-humanizado.{formato}"'})

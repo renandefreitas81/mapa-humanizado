@@ -77,3 +77,60 @@ def test_interpreta_textos(texto, tipo, val):
 
 def test_valores():
     assert valor("1.250,50") == 1250.5 and valor("360.00") == 360 and valor("1.250") == 1250
+
+
+def digitalizar(dpi=200):
+    """Transforma o exemplo em PDF só de imagem, torto, com sombra e ruído."""
+    import cv2
+    import numpy as np
+    import pypdfium2 as pdfium
+    from PIL import Image
+    im = np.array(pdfium.PdfDocument(str(EXEMPLOS / "loteamento-exemplo.pdf"))[0].render(scale=dpi / 72).to_pil().convert("RGB"))
+    h, w = im.shape[:2]
+    im = cv2.warpAffine(im, cv2.getRotationMatrix2D((w / 2, h / 2), .6, 1), (w, h), borderValue=(255,) * 3, flags=cv2.INTER_CUBIC)
+    im = im * np.linspace(.82, 1, w)[None, :, None] + np.random.default_rng(1).normal(0, 6, im.shape)
+    b = io.BytesIO()
+    Image.fromarray(np.clip(im, 0, 255).astype("uint8")).save(b, "PDF", resolution=dpi, quality=70)
+    return b.getvalue()
+
+
+def test_pdf_digitalizado_e_correcoes(cliente):
+    p = cliente.post("/api/projetos", files={"arquivo": ("scan.pdf", digitalizar())}).json()
+    lotes = [f for f in p["faces"] if f["tipo"] == "lote"]
+    assert p["digitalizado"] and 62 <= len(lotes) <= 71
+    assert sum(f["area"] in ("350,00", "360,00") for f in lotes) >= 45
+    assert not {t["t"] for t in p["textos"] if t["tipo"] == "medida" and not t["oculto"]} - {"12,00", "30,00", "12,50", "28,00"}
+    assert "lidos da imagem" in p["avisos"][0]["texto"]
+    u = f"/api/projetos/{p['id']}"
+    f = lotes[0]
+    r = cliente.put(f"{u}/faces/{f['id']}", json=dict(tipo="lote", numero="01", quadra="Z", area=f["area"], toda_quadra=True)).json()
+    assert 14 <= sum(x["quadra"] == "Z" for x in r["faces"]) <= 19
+    t = next(t for t in p["textos"] if t["tipo"] == "medida")
+    r = cliente.put(f"{u}/textos/{t['id']}", json=dict(t="9,99")).json()
+    assert next(x for x in r["textos"] if x["id"] == t["id"])["t"] == "9,99"
+    assert cliente.get(f"{u}/original.jpg").status_code == 200
+    r = cliente.put(f"{u}/estilos", json=dict(nomes=["Traços médios e escuros"]))
+    assert r.status_code == 200, r.text
+    assert cliente.get(f"{u}/mapa.pdf").status_code == 200
+
+
+def test_pdf_sem_planta_tambem_e_aceito(cliente):
+    from reportlab.pdfgen import canvas
+    b = io.BytesIO()
+    c = canvas.Canvas(b)
+    c.drawString(100, 700, "Contrato de compra e venda")
+    c.save()
+    r = cliente.post("/api/projetos", files={"arquivo": ("texto.pdf", b.getvalue())})
+    assert r.status_code == 200 and any("Nenhum lote" in a["texto"] for a in r.json()["avisos"])
+    assert cliente.get(f"/api/projetos/{r.json()['id']}/mapa.svg?edicao=true").status_code == 200
+
+
+def test_juntar_areas(cliente):
+    p = enviar(cliente, "loteamento-exemplo.pdf")
+    por = {(f["quadra"], f["numero"]): f["id"] for f in p["faces"]}
+    u = f"/api/projetos/{p['id']}/faces"
+    r = cliente.put(f"{u}/{por['A', '01']}/juntar/{por['A', '02']}").json()
+    assert abs(r["faces"][por["A", "01"]]["area_calc"] - 720) < 5
+    assert cliente.put(f"{u}/{por['A', '01']}/juntar/{por['D', '02']}").status_code == 422
+    r = cliente.put(f"{u}/{por['A', '01']}/dividir").json()
+    assert r["resumo"]["lotes"] == 70 and r["faces"][-1]["area_calc"] is None
