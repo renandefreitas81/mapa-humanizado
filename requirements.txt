@@ -1,0 +1,9 @@
+fastapi==0.170.5
+uvicorn==0.55.0
+python-multipart==0.0.36
+pdfplumber==0.11.11
+shapely==2.2.0
+ezdxf==1.4.5
+cairosvg==2.9.1
+pypdf==6.21.4
+numpy==2.5.3
