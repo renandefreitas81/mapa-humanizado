@@ -61,7 +61,7 @@ def _tesseract(img, psm, numeros=False):
     ok, png = cv2.imencode(".png", img)
     cmd = ["tesseract", "stdin", "stdout", "-l", "por", "--psm", str(psm), "--dpi", "300"]
     if numeros:
-        cmd += ["-c", "tessedit_char_whitelist=0123456789.,m²ABCDEFLOTQ "]
+        cmd += ["-c", "tessedit_char_whitelist=" + (numeros if isinstance(numeros, str) else "0123456789.,m²ABCDEFLOTQ ")]
     try:
         r = subprocess.run([*cmd, "tsv"], input=png.tobytes(), capture_output=True, timeout=120,
                            env={**os.environ, "OMP_THREAD_LIMIT": "1"})
@@ -118,6 +118,27 @@ def _sem_repetir(textos):
         if not any(_sobre(t, b) or _sobre(b, t) for b in bons):
             bons.append(t)
     return bons
+
+
+def tamanho_nativo(caminho, pagina):
+    """Pixels do lado maior quando a página é feita de imagens; None quando não é."""
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(caminho))
+    try:
+        pg = pdf[pagina - 1]
+        maior = 0
+        for i, o in enumerate(pg.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE], max_depth=3)):
+            if i > 200:
+                break
+            (x0, _, x1, _), (w, _) = o.get_pos() if hasattr(o, "get_pos") else o.get_bounds(), o.get_px_size()
+            if x1 - x0 > 20:
+                maior = max(maior, w / (x1 - x0))
+        return maior * max(pg.get_size()) or None
+    except Exception:
+        return None
+    finally:
+        pdf.close()
 
 
 def ler_textos(rgb):
@@ -201,6 +222,11 @@ def regioes(rgb, variante):
     _, linhas = _separar(tinta.astype(np.uint8))
     if falha:
         linhas = cv2.morphologyEx(linhas, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (falha, falha)))
+    return areas_fechadas(linhas)
+
+
+def areas_fechadas(linhas):
+    """Cada área branca cercada por traço vira um polígono, em pixels."""
     linhas = cv2.dilate(linhas, np.ones((2, 2), np.uint8))
     dist, rot = cv2.distanceTransformWithLabels(linhas, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_CCOMP)
     n = int(rot.max()) + 1

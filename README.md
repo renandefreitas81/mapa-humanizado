@@ -11,6 +11,12 @@ Recebe a planta 2D de um loteamento (qualquer PDF, inclusive digitalizado, ou DX
 
 Números, medidas e áreas são copiados como estão no projeto. Área calculada pelo desenho sai marcada com `*`.
 
+## Três formas de leitura
+
+- **Vetorial** (`leitura.py`, `analise.py`): PDF com linhas e textos, ou DXF.
+- **Imagem limpa de CAD** (`limpa.py`): separa as cores do desenho, lê números em círculo em qualquer giro, escolhe a metragem que bate com o desenho e copia as cotas como estão no original.
+- **Digitalizada** (`imagem.py`): foto ou scanner, com OCR geral.
+
 ## Limites atuais
 
 - PDF digitalizado é lido por OCR e sempre exige conferência: números podem sair errados ou em branco. Medida que não bate com o desenho fica escondida até alguém confirmar.

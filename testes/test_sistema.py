@@ -19,8 +19,17 @@ def cliente(tmp_path, monkeypatch):
     return TestClient(main.app)
 
 
+def mandar(cliente, nome, conteudo):
+    import time
+    r = cliente.post("/api/projetos", files={"arquivo": (nome, conteudo)})
+    while r.status_code == 200 and r.json().get("lendo"):
+        time.sleep(.1)
+        r = cliente.get(f"/api/projetos/{r.json()['id']}")
+    return r
+
+
 def enviar(cliente, nome):
-    r = cliente.post("/api/projetos", files={"arquivo": (nome, (EXEMPLOS / nome).read_bytes())})
+    r = mandar(cliente, nome, (EXEMPLOS / nome).read_bytes())
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -56,7 +65,7 @@ def test_texto_da_pessoa_e_escapado(cliente):
 
 def test_arquivos_recusados(cliente):
     for nome in ("a.dwg", "a.pdf", "a.txt"):
-        assert cliente.post("/api/projetos", files={"arquivo": (nome, b"nada")}).status_code == 422
+        assert mandar(cliente, nome, b"nada").status_code == 422
     assert cliente.get("/api/projetos/..").status_code == 404
 
 
@@ -95,7 +104,7 @@ def digitalizar(dpi=200):
 
 
 def test_pdf_digitalizado_e_correcoes(cliente):
-    p = cliente.post("/api/projetos", files={"arquivo": ("scan.pdf", digitalizar())}).json()
+    p = mandar(cliente, "scan.pdf", digitalizar()).json()
     lotes = [f for f in p["faces"] if f["tipo"] == "lote"]
     assert p["digitalizado"] and 62 <= len(lotes) <= 71
     assert sum(f["area"] in ("350,00", "360,00") for f in lotes) >= 45
@@ -120,7 +129,7 @@ def test_pdf_sem_planta_tambem_e_aceito(cliente):
     c = canvas.Canvas(b)
     c.drawString(100, 700, "Contrato de compra e venda")
     c.save()
-    r = cliente.post("/api/projetos", files={"arquivo": ("texto.pdf", b.getvalue())})
+    r = mandar(cliente, "texto.pdf", b.getvalue())
     assert r.status_code == 200 and any("Nenhum lote" in a["texto"] for a in r.json()["avisos"])
     assert cliente.get(f"/api/projetos/{r.json()['id']}/mapa.svg?edicao=true").status_code == 200
 
@@ -134,3 +143,37 @@ def test_juntar_areas(cliente):
     assert cliente.put(f"{u}/{por['A', '01']}/juntar/{por['D', '02']}").status_code == 422
     r = cliente.put(f"{u}/{por['A', '01']}/dividir").json()
     assert r["resumo"]["lotes"] == 70 and r["faces"][-1]["area_calc"] is None
+
+
+def test_imagem_limpa_de_cad_com_numero_em_circulo(cliente):
+    """Planta em imagem colorida: curvas vermelhas por cima, número em círculo azul girado, cota encostada na divisa."""
+    import math
+
+    from PIL import Image, ImageDraw, ImageFont
+    import matplotlib.font_manager as fm
+    fonte = lambda t: ImageFont.truetype(fm.findfont("DejaVu Sans"), t)
+    im = Image.new("RGB", (4960, 3508), "white")
+    d = ImageDraw.Draw(im)
+    n = 0
+    for fila in range(2):
+        for col in range(9):
+            n += 1
+            x, y = 600 + col * 240, 900 + fila * 500
+            d.rectangle([x, y, x + 240, y + 500], outline="black", width=3)
+            d.text((x + 120, y + 260), "480,00 m²", fill="black", font=fonte(26), anchor="mm")
+            d.text((x + 120, y + 485), "12,00 m", fill="black", font=fonte(20), anchor="mm")
+            t = Image.new("RGBA", (90, 90))
+            e = ImageDraw.Draw(t)
+            e.ellipse([12, 12, 78, 78], outline=(0, 0, 255, 255), width=2)
+            e.text((45, 45), f"{n:02d}", fill=(0, 0, 255, 255), font=fonte(30), anchor="mm")
+            t = t.rotate(-35 + col * 8, resample=Image.BICUBIC)
+            im.paste(t, (x + 75, y + 60), t)
+    for k in range(12):
+        d.line([(400 + i * 60, 800 + k * 100 + 30 * math.sin(i / 4)) for i in range(45)], fill=(200, 60, 50), width=2)
+    b = io.BytesIO()
+    im.save(b, "PDF", resolution=300, quality=98)
+    p = mandar(cliente, "limpa.pdf", b.getvalue()).json()
+    lotes = [f for f in p["faces"] if f["tipo"] == "lote"]
+    assert len(lotes) == 18 and sum(f["area"] == "480,00" for f in lotes) == 18
+    assert len({f["numero"] for f in lotes} & {f"{i:02d}" for i in range(1, 19)}) >= 16
+    assert sum(t["copiada"] for t in p["textos"]) >= 14

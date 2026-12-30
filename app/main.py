@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import logging
 import threading
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ from .imagem import desenhar_pagina
 DADOS = Path(os.environ.get("PASTA_DADOS", "dados"))
 SENHA = os.environ.get("SENHA_ACESSO", "")
 LIMITE = 40 * 1024 * 1024
+em_leitura: set[str] = set()
 trava = threading.Lock()
 leitura_unica = threading.Semaphore(1)  # OCR ocupa bastante memória
 basico = HTTPBasic(auto_error=False)
@@ -61,7 +63,7 @@ def resposta(pid, proj):
                 escala_origem=proj["escala_origem"], estilos=proj["estilos"], digitalizado=proj.get("digitalizado", False),
                 tem_original=(DADOS / pid / "original.pdf").exists(), resumo=desenho.resumo(proj), avisos=conferir(proj),
                 faces=[{c: f[c] for c in ("id", "tipo", "numero", "quadra", "area", "area_calc", "nome")} for f in proj["faces"]],
-                textos=[t for t in proj["textos"] if t["tipo"] in ("medida", "rua")])
+                textos=[{**{c: v for c, v in t.items() if c != "desenho"}, "copiada": bool(t.get("desenho"))} for t in proj["textos"] if t["tipo"] in ("medida", "rua")])
 
 
 @app.get("/saude")
@@ -83,25 +85,47 @@ def criar(arquivo: UploadFile = File(), pagina: int | None = Form(None)):
     ext = nome.lower().rsplit(".", 1)[-1]
     if ext not in ("pdf", "dxf", "dwg"):
         raise ErroLeitura("Envie um arquivo PDF ou DXF.")
+    if ext == "dwg":
+        raise ErroLeitura("DWG ainda não é lido direto. No AutoCAD, salve como DXF ou exporte em PDF e envie de novo.")
     pid = uuid.uuid4().hex
     (DADOS / pid).mkdir(parents=True)
     original = DADOS / pid / f"original.{ext}"
     original.write_bytes(conteudo)
+    em_leitura.add(pid)
+    threading.Thread(target=processar, args=(pid, original, nome, pagina), daemon=True).start()
+    return dict(id=pid, lendo=True)
+
+
+def processar(pid, original, nome, pagina):
+    """A leitura de uma planta em imagem leva minutos: roda à parte e o celular só pergunta se terminou."""
     try:
         with leitura_unica:
             proj = analisar(ler(original, nome, pagina))
-    except Exception:
-        original.unlink()
-        (DADOS / pid).rmdir()
-        raise
-    proj.update(arquivo=nome, config=dict(titulo="", local="", contato="", paleta="natural", medidas=True, areas=True,
+        iniciar(pid, proj, nome)
+    except Exception as e:
+        if not isinstance(e, ErroLeitura):
+            logging.exception("Falha ao ler %s", pid)
+        texto = str(e) if isinstance(e, ErroLeitura) else "Não consegui ler esta planta. Tente enviar outra versão do arquivo."
+        (DADOS / pid / "erro.txt").write_text(texto, "utf-8")
+        original.unlink(missing_ok=True)
+    finally:
+        em_leitura.discard(pid)
+
+
+def iniciar(pid, proj, nome):
+    sug = proj.get("sugestao") or {}
+    proj.update(arquivo=nome, config=dict(titulo=sug.get("titulo", ""), local=sug.get("local", ""), contato="", paleta="natural", medidas=True, areas=True,
                                           arvores=True, tabela=True, norte=None))
     gravar(pid, proj)
-    return resposta(pid, proj)
 
 
 @app.get("/api/projetos/{pid}", dependencies=[Depends(acesso)])
 def obter(pid: str):
+    if pid in em_leitura:
+        return dict(id=pid, lendo=True)
+    if re.fullmatch(r"[0-9a-f]{32}", pid) and (DADOS / pid).is_dir() and not (DADOS / pid / "projeto.json").exists():
+        erro = DADOS / pid / "erro.txt"
+        raise ErroLeitura(erro.read_text("utf-8") if erro.exists() else "A leitura foi interrompida. Envie a planta de novo.")
     return resposta(pid, abrir(pid))
 
 
@@ -109,13 +133,13 @@ class MudaFace(BaseModel):
     tipo: Literal["lote", "verde", "lazer", "institucional", "agua", "via", "outro", "ignorar"]
     numero: str = Field("", max_length=8)
     quadra: str = Field("", max_length=8)
-    area: str = Field("", max_length=16, pattern=r"^(\d[\d.,]*)?$")
+    area: str = Field("", max_length=16, pattern=r"^(\d[\d.,]*( ha)?)?$")
     nome: str = Field("", max_length=60)
     toda_quadra: bool = False
 
 
 class MudaTexto(BaseModel):
-    t: str = Field(min_length=1, max_length=60)
+    t: str = Field("", max_length=60)
     oculto: bool = False
 
 

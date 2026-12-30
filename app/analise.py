@@ -12,10 +12,11 @@ from shapely import STRtree, affinity, get_parts, maximum_inscribed_circle, poly
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import split
 
-from . import imagem
+from . import imagem, limpa
 from .leitura import ErroLeitura
 
 RE_AREA = re.compile(r"(\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:[.,]\d+)?)\s*m\s*(?:²|2\b)", re.I)
+RE_HECTARE = re.compile(r"(\d+(?:[.,]\d+)+)\s*ha\b", re.I)
 RE_LOTE = re.compile(r"^(LOTES?|LTS?|L)?[\s.:\-]*(?:N[º°.]\s*)?(\d{1,3}(?:-?[A-Z])?)$")
 RE_MEDIDA = re.compile(r"^(?:[RD]\s*=\s*)?\d{1,4}[.,]\d{1,3}\s*m?$", re.I)
 RE_QUADRA = re.compile(r"^(QUADRA|QUAD|QDA|QD|Q)(?:[\s.:\-]+([A-Z]{1,2})|[\s.:\-]*(\d{1,3}[A-Z]?))$")
@@ -44,6 +45,15 @@ def valor(txt):
     return float(txt)
 
 
+def metros(area):
+    """Valor em m² de uma área escrita como '500,40' ou '1,6340 ha'."""
+    return valor(area[:-2].strip()) * 10000 if area.endswith("ha") else valor(area)
+
+
+def com_unidade(area):
+    return area if area.endswith("ha") else f"{area} m²"
+
+
 def formatar(v):
     return f"{v:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
 
@@ -53,10 +63,11 @@ def interpretar(textos):
         t["id"] = i
         s = limpo(t["t"])
         t["tipo"] = "outro"
-        area = RE_AREA.search(t["t"])
-        resto = limpo(RE_AREA.sub("", t["t"])).strip(" -–:=/") if area else s
+        area, hectare = RE_AREA.search(t["t"]), RE_HECTARE.search(t["t"])
+        area = area or hectare
+        resto = limpo(t["t"].replace(area.group(0), "")).strip(" -–:=/") if area else s
         if area:
-            t["area"] = area.group(1)
+            t["area"] = area.group(1) + (" ha" if area is hectare else "")
             resto = re.sub(r"\s*\b(AREA|A)\s*[:=]?\s*$", "", resto).strip(" -–:=/")
             t["tipo"] = "area"
         lote = RE_LOTE.match(resto)
@@ -158,21 +169,29 @@ def _contar(proj):
 
 def analisar(bruto, estilos=None):
     """Tenta o desenho vetorial; se não achar lotes, lê a página como imagem. Nunca recusa um PDF que abriu."""
-    por_imagem = bool(estilos and set(estilos) <= set(imagem.VARIANTES))
+    por_imagem = bool(estilos and set(estilos) <= {*imagem.VARIANTES, *limpa.VARIANTES})
     proj = None
     if bruto["linhas"] and not por_imagem:
         # letras convertidas em desenho não aparecem como texto: usa o OCR guardado, se houver
-        textos = bruto["textos"] + _texto_ocr(bruto) if bruto.get("ocr") else bruto["textos"]
+        textos = bruto["textos"] + _texto_ocr(bruto) if isinstance(bruto.get("ocr"), list) else bruto["textos"]
         proj = _montar(bruto, textos, estilos, None)
         proj["ocr"] = bruto.get("ocr")
         if estilos or not bruto.get("caminho") or _contar(proj) >= 3:
             return proj
     if not bruto.get("caminho"):
         raise ErroLeitura("Não encontrei o desenho do loteamento neste arquivo.")
+    if not isinstance(bruto.get("ocr"), list):
+        nativo = imagem.tamanho_nativo(bruto["caminho"], bruto["pagina"]) or 0
+        rgb, k = imagem.desenhar_pagina(bruto["caminho"], bruto["pagina"], min(max(nativo, 5000), 7600))
+        if limpa.eh_limpa(rgb):
+            colorido = _analisar_limpa(bruto, rgb, k, estilos)
+            if colorido:
+                return colorido
+        bruto["ocr"] = None
     rgb, k = imagem.desenhar_pagina(bruto["caminho"], bruto["pagina"])
-    limpa = None
+    letras = None
     if not bruto.get("ocr"):
-        lidos, limpa = imagem.ler_textos(rgb)
+        lidos, letras = imagem.ler_textos(rgb)
         bruto["ocr"] = _em_pontos(lidos, k)
     if proj:
         com_ocr = _montar(bruto, bruto["textos"] + _texto_ocr(bruto), None, None)
@@ -185,9 +204,9 @@ def analisar(bruto, estilos=None):
     opcoes = {n: [imagem.para_pagina(p, k) for p in imagem.regioes(rgb, n)] for n in nomes}  # um por vez, para poupar memória
     usado = max(nomes, key=lambda n: _avaliar(opcoes[n], textos, area_folha, True))
     faces = _combinar(opcoes, usado, textos, area_folha) if len(nomes) > 1 else opcoes[usado]
-    if limpa is not None:
+    if letras is not None:
         lotes = imagem.do_tamanho_de_lote(faces, textos)
-        novos = _em_pontos(imagem.ler_dentro(limpa, [affinity.scale(p, k, k, origin=(0, 0)) for p in lotes]), k)
+        novos = _em_pontos(imagem.ler_dentro(letras, [affinity.scale(p, k, k, origin=(0, 0)) for p in lotes]), k)
         dentro = STRtree(lotes) if lotes else None
         # dentro dos lotes a segunda leitura complementa a primeira, sem duplicar
         juntos = imagem._sem_repetir([dict(t, conf=t["conf"] + 5) for t in novos if _util(t)] +
@@ -198,6 +217,122 @@ def analisar(bruto, estilos=None):
     proj = _montar(bruto, bruto["textos"] + _texto_ocr(bruto), [usado], faces)
     proj["ocr"] = bruto["ocr"]
     return proj
+
+
+def _analisar_limpa(bruto, rgb, k, estilos):
+    """Imagem limpa saída do CAD: separa por cor, confere cada metragem com o desenho e copia as cotas."""
+    escala = max(rgb.shape) / 7000
+    cam = limpa.camadas(rgb)
+    guardado = bruto.get("ocr") or dict(tipo="limpa", deitados=limpa.textos_deitados(rgb, cam), circulos=limpa.numeros_em_circulo(rgb, cam, escala))
+    deitados = _texto_ocr(dict(ocr=guardado["deitados"]))
+    circulos = guardado["circulos"]
+    textos = interpretar(bruto["textos"] + deitados)
+    if len(circulos) >= 4:  # o número está no círculo: algarismo solto em outro lugar não é lote
+        textos = [t for t in textos if t["tipo"] != "lote"] + interpretar([dict(c, t=c["t"] or "?") for c in circulos])
+    if sum(t["tipo"] in ("lote", "area") for t in textos) < 4:
+        return None
+    em_px = [dict(t) for t in textos]
+    folha = rgb.shape[0] * rgb.shape[1]
+    nomes = [e for e in estilos or limpa.VARIANTES if e in limpa.VARIANTES] or list(limpa.VARIANTES)
+    opcoes, largas, guarda = {}, [], {}
+    for n in nomes:
+        retos = limpa.tracos(cam, n, escala)
+        guarda[n] = retos
+        opcoes.update({(n, f): limpa.regioes(retos, escala, f) for f in (5, 15)})
+        largas += limpa.regioes(retos, escala, 31)  # contorno com falha grande: só para reserva, APP e afins
+    usado = max(opcoes, key=lambda o: _avaliar(opcoes[o], em_px, folha, True))
+    faces = _combinar(opcoes, usado, em_px, folha)
+
+    por_face = _dentro(faces, em_px)
+    lotes = [f for f, ts in por_face.items() if any(t["tipo"] in ("lote", "area") for t in ts) and faces[f].area < folha * .05]
+    if len(lotes) < 3:
+        return None
+    med = statistics.median(faces[f].area for f in lotes)
+    com_num = {f for f in lotes if any(t["tipo"] == "lote" for t in por_face[f])}
+    lotes = [f for f in (com_num if len(circulos) >= 4 else lotes) if med * .2 < faces[f].area < med * 5]
+    razoes = [metros(t["area"]) / faces[f].area for f in lotes for t in por_face[f] if "area" in t and metros(t["area"]) > 0]
+    m2 = statistics.median(razoes) if len(razoes) >= 3 else None
+
+    # áreas grandes com nome (reserva, APP): procura em todas as cores a que fecha em volta do nome
+    grupo = unary_union([faces[f] for f in lotes])
+    extras = []
+    for t in em_px:
+        if t["tipo"] != "rotulo":
+            continue
+        p = Point(t["x"], t["y"])
+        escrita = min((o for o in em_px if "area" in o and abs(o["x"] - t["x"]) < 160 * escala and 0 < o["y"] - t["y"] < 90 * escala),
+                      key=lambda o: o["y"] - t["y"], default=None)
+        alvo = metros(escrita["area"]) / m2 if escrita and m2 else None
+        cand = [f for fs in [*opcoes.values(), largas] for f in fs if med * 1.5 < f.area < folha * .3 and f.contains(p)
+                and f.distance(grupo) < med ** .5 * 4 and f.intersection(grupo).area < med * .3]
+        if cand:
+            f = min(cand, key=lambda f: abs(f.area / alvo - 1)) if alvo else min(cand, key=lambda f: f.area)
+            if not alvo or abs(f.area / alvo - 1) < .12:
+                faces = [g for g in faces if not g.contains(p) and g.intersection(f).area < g.area * .5]
+                extras.append(f)
+                t["achado"] = True
+    faces += extras
+    em_px = [t for t in em_px if t["tipo"] != "rotulo" or t.get("achado")]  # o resto é legenda ou carimbo
+
+    # metragem: várias leituras, e vale a que o desenho confirma
+    por_face = _dentro(faces, em_px)
+    lotes = [f for f, ts in por_face.items() if faces[f].area < med * 5 and any(t["tipo"] in ("lote", "area") for t in ts)]
+    lidas = limpa.metragens(rgb, cam, [faces[f] for f in lotes], escala)
+    tirar, novos = set(), []
+
+    def eleger(f, ls, tol):
+        votos = {}
+        for t in ls:
+            for v in re.findall(r"\d{1,3}(?:\.\d{3})*,\d\d|\d{4,6}", t["t"].replace(" ", "")):
+                v = v if "," in v else v[:-2] + "," + v[-2:]
+                if not m2 or abs(valor(v) / (faces[f].area * m2) - 1) < tol:
+                    votos[v] = votos.get(v, 0) + 1
+        return votos
+
+    eleitas = {f: eleger(f, [*ls, *(t for t in por_face[f] if "area" in t)], .035) for f, ls in zip(lotes, lidas)}
+    falta = [f for f in lotes if not eleitas[f]]
+    if falta and m2:
+        for f, ls in zip(falta, limpa.metragens(rgb, cam, [faces[f] for f in falta], escala, 45 * escala)):
+            de_outros = {v for g, vs in eleitas.items() if g != f for v in vs}
+            eleitas[f] = {v: n for v, n in eleger(f, ls, .06).items() if v not in de_outros}
+    primeira = {f for f in lotes if f not in falta}
+    for f, votos in eleitas.items():
+        tirar |= {t["id"] for t in por_face[f] if "area" in t}
+        if votos:
+            v = max(votos, key=votos.get)
+            c = faces[f].representative_point()
+            novos.append(dict(t=f"{v} m²", x=c.x, y=c.y, ang=0, size=14 * escala, larg=80 * escala, conf=95 if votos[v] > 1 and f in primeira else 60))
+    em_px = [t for t in em_px if not (t["tipo"] == "area" and t["id"] in tirar)] + novos
+    divisas = [faces[f] for f in lotes]
+    cotas = limpa.cotas_desenhadas(rgb, cam, guarda[usado[0]], divisas, escala)
+
+    final = [{c: v for c, v in t.items() if c in ("t", "x", "y", "ang", "size", "larg", "conf", "circulo")} for t in em_px]
+    proj = _montar(bruto, [dict(t, x=t["x"] / k, y=t["y"] / k, size=t["size"] / k) for t in final if t["t"] != "?"],
+                   [usado[0]], [imagem.para_pagina(p, k) for p in faces], len(circulos) >= 4)
+    base = 1 + max((t["id"] for t in proj["textos"]), default=0) + len(final)
+    for i, c in enumerate(cotas):
+        d = "".join("M" + "L".join(f"{x / k:.3f},{y / k:.3f}" for x, y in tr) + "Z" for tr in c["tracos"])
+        proj["textos"].append(dict(id=base + i, t="", x=round(c["x"] / k, 2), y=round(c["y"] / k, 2), ang=round(c["ang"], 1),
+                                   size=round(c["size"] / k, 2), tipo="medida", valor=None, oculto=False, duvida=False, desenho=d))
+    proj["estilos"] = [dict(nome=e, usado=e == usado[0], linhas=None) for e in limpa.VARIANTES]
+    proj["sugestao"] = _cabecalho(deitados, lambda t: limpa.ler_linha(rgb, t["x"], t["y"], t["larg"] * 1.7, t["size"]))
+    proj["ocr"] = guardado
+    nums = [f["numero"] for f in proj["faces"] if f["tipo"] == "lote" and f["numero"]]
+    proj["numerado"] = len(set(nums)) > len(nums) * .9  # numeração única no projeto todo: não há quadras a cobrar
+    return proj
+
+
+def _cabecalho(textos, reler):
+    """Nome e lugar do empreendimento, quando estão escritos no carimbo."""
+    exp = re.compile(r"(CONDOM[IÍ]NIO|LOTEAMENTO|RESIDENCIAL|CH[AÁ]CARAS|PARQUE RESIDENCIAL)\s+\w.*")
+    nomes = [t for t in textos if exp.match(t["t"].upper()) and t["conf"] > 50]
+    nome = ""
+    if nomes:
+        t = max(nomes, key=lambda t: len(t["t"]))
+        inteiro = exp.search(reler(t).upper())
+        nome = inteiro.group(0) if inteiro and len(inteiro.group(0)) >= len(t["t"]) else t["t"]
+    lugar = [t["t"] for t in textos if re.search(r"[-/–]\s*[A-Z]{2}$", t["t"]) and len(t["t"]) > 8 and t["conf"] > 50]
+    return dict(titulo=nome.strip(" |_-.")[:80], local=max(lugar, key=len, default="")[:80])
 
 
 def _combinar(opcoes, usado, textos, area_folha):
@@ -242,6 +377,10 @@ def _combinar(opcoes, usado, textos, area_folha):
                 fora |= set(dentro)
                 entra.append(p)
         faces = [f for i, f in enumerate(faces) if i not in fora] + entra
+        # lote que só fechou no outro corte: no melhor, ele vazou para o fundo da folha
+        arv = STRtree(faces)
+        faces += [p for p, n in lote if n == 2 and sum(faces[i].intersection(p).area for i in arv.query(p, "intersects")
+                                                       if faces[i].area < med * 5) < p.area * .08]
     return faces
 
 
@@ -281,7 +420,7 @@ def _folha(face, bruto):
     return x1 - x0 > bruto["w"] * .8 and y1 - y0 > bruto["h"] * .75
 
 
-def _montar(bruto, textos, estilos, faces):
+def _montar(bruto, textos, estilos, faces, numerado=False):
     textos = interpretar(textos)
     for t in textos:  # nome de quadra com duas letras, no OCR, quase sempre é leitura errada
         if t["tipo"] == "quadra" and "conf" in t and re.fullmatch("[A-Z]{2}", t["valor"]):
@@ -311,12 +450,13 @@ def _montar(bruto, textos, estilos, faces):
         carimbo = any(t["tipo"] == "carimbo" for t in ts)
         if rotulos and med * .2 < face.area < area_folha * .5 and not carimbo:
             item.update(tipo=rotulos[0]["valor"], nome=rotulos[0]["t"])
-        elif nums and med * .12 < face.area < med * 12 and not carimbo:
-            if "conf" in nums[0]:  # pedaço de medida lido como número: fica fora do sentido ou do tamanho dos demais
+        elif (nums or numerado and areas) and med * .12 < face.area < med * 12 and not carimbo:
+            if nums and "conf" in nums[0] and not numerado:  # pedaço de medida lido como número: fica fora do sentido ou do tamanho dos demais
                 certos = [t for t in nums if t["explicito"] or (abs(t["ang"] - sentido) < 25 and t["size"] > max(n["size"] for n in nums) * .62)]
                 nums = certos or nums
                 nums[0]["conf"] = nums[0].get("conf", 100) if certos else 0
             nums.sort(key=lambda t: (not t["explicito"], -t["size"]))
+            nums = nums or [dict(valor="", explicito=True)]
             item.update(tipo="lote", numero=nums[0]["valor"])
             if nums[0].get("conf", 100) < 80:
                 item["aviso"] = f"Lote {nums[0]['valor']}: número lido com dúvida, confira"
@@ -328,13 +468,15 @@ def _montar(bruto, textos, estilos, faces):
             continue
         if item["tipo"] not in ("ignorar", "via") and areas:
             item.update(area=areas[0]["area"], area_origem="projeto")
+            if item["tipo"] == "lote" and areas[0].get("conf", 100) < 70 and not item["aviso"]:
+                item["aviso"] = f"Lote {item['numero'] or 'sem número'}: área lida com dúvida ({com_unidade(item['area'])}), confira no original"
         itens.append((face, item))
 
-    if any("conf" in t for t in textos):
+    if any("conf" in t for t in textos) and not numerado:
         _completar(itens, med)
 
     # escala: primeiro pelas áreas escritas, depois pela unidade do DXF, depois pelo carimbo
-    razoes = [(valor(it["area"]) / f.area) ** .5 for f, it in itens if it["tipo"] == "lote" and it["area"] and valor(it["area"]) > 0]
+    razoes = [(metros(it["area"]) / f.area) ** .5 for f, it in itens if it["tipo"] == "lote" and it["area"] and metros(it["area"]) > 0]
     metro, origem = None, None
     if len(razoes) >= 3:
         metro, origem = statistics.median(razoes), "áreas escritas nos lotes"
@@ -348,8 +490,8 @@ def _montar(bruto, textos, estilos, faces):
 
     if metro and any("conf" in t for t in textos):
         for f, it in itens:  # metragem lida pela metade ou de outro lote não entra no mapa
-            if it["tipo"] == "lote" and it["area"] and abs(valor(it["area"]) / (f.area * metro ** 2) - 1) > .3:
-                it.update(aviso=f"Lote {it['numero'] or 'sem número'}: a área lida ({it['area']} m²) não bate com o desenho", area="", area_origem="")
+            if it["tipo"] == "lote" and it["area"] and abs(metros(it["area"]) / (f.area * metro ** 2) - 1) > .3:
+                it.update(aviso=f"Lote {it['numero'] or 'sem número'}: a área lida ({com_unidade(it['area'])}) não bate com o desenho", area="", area_origem="")
 
     _quadras(itens, [t for t in textos if t["tipo"] == "quadra"], med)
     saida = []
@@ -502,11 +644,13 @@ def conferir(proj):
     avisos = []
     lotes = [f for f in proj["faces"] if f["tipo"] == "lote"]
     if proj.get("digitalizado"):
-        avisos.append(dict(id=None, texto="Os números desta planta foram lidos da imagem e podem ter erro. "
+        avisos.append(dict(id=None, texto="Os números e áreas desta planta foram lidos da imagem e podem ter erro. "
                                           "Compare todos com o original antes de divulgar."))
         n = sum(1 for t in proj["textos"] if t.get("duvida") and t["oculto"])
         if n:
             avisos.append(dict(id=None, texto=f"{n} medida(s) lidas com dúvida estão escondidas. Toque nelas no mapa para conferir."))
+        if any(t.get("desenho") for t in proj["textos"]):
+            avisos.append(dict(id=None, texto="As medidas foram copiadas do desenho original. Confira se falta alguma."))
         if lotes and not any(t["tipo"] == "medida" for t in proj["textos"]):
             avisos.append(dict(id=None, texto="Não consegui ler as medidas dos lotes nesta imagem."))
     if not lotes:
@@ -516,6 +660,8 @@ def conferir(proj):
     for f in lotes:
         if f["aviso"]:
             avisos.append(dict(id=f["id"], texto=f["aviso"]))
+        if not f["area"] and proj.get("digitalizado") and f["numero"]:
+            avisos.append(dict(id=f["id"], texto=f"Lote {f['numero']}: não consegui ler a área; o mapa mostra a calculada pelo desenho"))
         if not f["numero"]:
             avisos.append(dict(id=f["id"], texto="Lote sem número"))
             continue
@@ -526,21 +672,21 @@ def conferir(proj):
         vistos[chave] = f
         if f["area"] and f["area_calc"]:
             try:
-                esc = valor(f["area"])
+                esc = metros(f["area"])
             except ValueError:
                 avisos.append(dict(id=f["id"], texto=f"Área do lote {f['numero']} não é um número: {f['area']}"))
                 continue
             if esc and abs(esc - f["area_calc"]) / esc > .05:
                 avisos.append(dict(id=f["id"], texto=f"Lote {f['numero']}{' da quadra ' + f['quadra'] if f['quadra'] else ''}: "
-                                   f"área escrita {f['area']} m², desenho mede {formatar(f['area_calc'])} m²"))
+                                   f"área escrita {com_unidade(f['area'])}, desenho mede {formatar(f['area_calc'])} m²"))
     por_quadra = {}
     for q, n in vistos:
         if n.isdigit():
             por_quadra.setdefault(q, set()).add(int(n))
     for q, ns in sorted(por_quadra.items()):
         falta = sorted(set(range(min(ns), max(ns) + 1)) - ns)
-        if q and falta:
-            avisos.append(dict(id=None, texto=f"Quadra {q}: não encontrei o(s) lote(s) {', '.join(map(str, falta[:20]))}"
+        if falta and (q or proj.get("numerado")):
+            avisos.append(dict(id=None, texto=(f"Quadra {q}: n" if q else "N") + f"ão encontrei o(s) lote(s) {', '.join(map(str, falta[:20]))}"
                                + (f" e mais {len(falta) - 20}" if len(falta) > 20 else "")))
     polis = [poligono(f) for f in lotes]
     if proj.get("digitalizado"):
@@ -558,7 +704,7 @@ def conferir(proj):
         avisos.append(dict(id=None, texto=f"{len(soltos)} número(s) do projeto ficaram fora dos lotes: "
                            + ", ".join(soltos[:15]) + ("…" if len(soltos) > 15 else "")))
     sem = sum(1 for f in lotes if not f["quadra"])
-    if sem and proj.get("digitalizado"):
+    if sem and not proj.get("numerado") and proj.get("digitalizado"):
         avisos.append(dict(id=None, texto=f"{sem} lote(s) sem quadra. Toque em um lote, escreva a quadra e marque “todos os lotes encostados”."))
     if not proj["metro"]:
         avisos.append(dict(id=None, texto="Não encontrei a escala, então as áreas que não estão escritas no projeto ficam em branco."))

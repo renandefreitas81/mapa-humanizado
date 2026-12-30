@@ -8,10 +8,10 @@ from html import escape
 from shapely import STRtree, affinity, get_parts, unary_union
 from shapely.geometry import LineString, Point, Polygon, box
 
-from .analise import centro, formatar, limpo, poligono, valor
+from .analise import centro, com_unidade, formatar, metros, limpo, poligono
 
 L, A = 1684, 1190  # A2 em pontos, paisagem
-MARGEM, PAINEL = 36, 372
+MARGEM, PAINEL, RODAPE = 36, 372, 236
 FONTE = "Open Sans, Lato, Arial, sans-serif"
 
 PALETAS = {
@@ -74,7 +74,7 @@ def resumo(proj):
     areas = []
     for f in lotes:
         try:
-            areas.append(valor(f["area"]) if f["area"] else f["area_calc"])
+            areas.append(metros(f["area"]) if f["area"] else f["area_calc"])
         except ValueError:
             areas.append(None)
     ok = [a for a in areas if a]
@@ -87,8 +87,6 @@ def resumo(proj):
 def svg(proj, edicao=False, original=None):
     cfg = proj["config"]
     cor = PALETAS.get(cfg["paleta"], PALETAS["natural"])
-    larg_mapa = L - PAINEL - MARGEM * 2.5
-    alt_mapa = A - MARGEM * 2
     ativos = [f for f in proj["faces"] if f["tipo"] not in ("ignorar", "juntada")]
     orig = {f["id"]: poligono(f) for f in proj["faces"]}
     base = [orig[f["id"]] for f in ativos] or [box(0, 0, proj["w"], proj["h"])]
@@ -100,9 +98,17 @@ def svg(proj, edicao=False, original=None):
         x0, x1 = min(x0, t["x"] - t["size"]), max(x1, t["x"] + t["size"])
         y0, y1 = min(y0, t["y"] - t["size"]), max(y1, t["y"] + t["size"])
     x0, y0, x1, y1 = x0 - folga, y0 - folga, x1 + folga, y1 + folga
+    em_pe = (y1 - y0) > (x1 - x0) * 1.15
+    LF, AF = (A, L) if em_pe else (L, A)
+    topo = MARGEM
+    if em_pe:
+        topo = MARGEM + 96
+        larg_mapa, alt_mapa = LF - MARGEM * 2, AF - topo - MARGEM * 1.5 - RODAPE
+    else:
+        larg_mapa, alt_mapa = LF - PAINEL - MARGEM * 2.5, AF - MARGEM * 2
     k = min(larg_mapa / (x1 - x0), alt_mapa / (y1 - y0))
     dx = MARGEM + (larg_mapa - (x1 - x0) * k) / 2 - x0 * k
-    dy = MARGEM + (alt_mapa - (y1 - y0) * k) / 2 - y0 * k
+    dy = topo + (alt_mapa - (y1 - y0) * k) / 2 - y0 * k
 
     def tr(p):
         return affinity.affine_transform(p, [k, 0, 0, k, dx, dy])
@@ -110,16 +116,16 @@ def svg(proj, edicao=False, original=None):
     geo = {i: tr(p) for i, p in orig.items()}
     lotes = [f for f in ativos if f["tipo"] == "lote"]
     ref = sorted(geo[f["id"]].area for f in lotes)[len(lotes) // 2] ** .5 if lotes else 60
-    quadro = box(MARGEM, MARGEM, MARGEM + larg_mapa, MARGEM + alt_mapa)
+    quadro = box(MARGEM, topo, MARGEM + larg_mapa, topo + alt_mapa)
 
-    s = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {L} {A}" '
-         f'width="{L}" height="{A}" font-family="{FONTE}">', SIMBOLOS,
-         f'<clipPath id="q"><rect x="{MARGEM}" y="{MARGEM}" width="{larg_mapa:.0f}" height="{alt_mapa:.0f}" rx="10"/></clipPath>',
-         f'<rect width="{L}" height="{A}" fill="#fff"/><g clip-path="url(#q)">',
-         f'<rect x="{MARGEM}" y="{MARGEM}" width="{larg_mapa:.0f}" height="{alt_mapa:.0f}" fill="{cor["fundo"]}"/>']
+    s = [f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 {LF} {AF}" '
+         f'width="{LF}" height="{AF}" font-family="{FONTE}">', SIMBOLOS,
+         f'<clipPath id="q"><rect x="{MARGEM}" y="{topo}" width="{larg_mapa:.0f}" height="{alt_mapa:.0f}" rx="10"/></clipPath>',
+         f'<rect width="{LF}" height="{AF}" fill="#fff"/><g clip-path="url(#q)">',
+         f'<rect x="{MARGEM}" y="{topo}" width="{larg_mapa:.0f}" height="{alt_mapa:.0f}" fill="{cor["fundo"]}"/>']
     sorte = random.Random(7)
     for _ in range(26):
-        s.append(f'<ellipse cx="{sorte.uniform(0, larg_mapa):.0f}" cy="{sorte.uniform(0, A):.0f}" rx="{sorte.uniform(50, 170):.0f}" '
+        s.append(f'<ellipse cx="{sorte.uniform(0, larg_mapa):.0f}" cy="{sorte.uniform(0, AF):.0f}" rx="{sorte.uniform(50, 170):.0f}" '
                  f'ry="{sorte.uniform(30, 90):.0f}" fill="{cor["mancha"]}" opacity=".5"/>')
 
     solo = [geo[f["id"]] for f in ativos if f["tipo"] != "via"]
@@ -165,7 +171,7 @@ def svg(proj, edicao=False, original=None):
             escritos.append(f'<circle cx="{cx:.1f}" cy="{cy - sobe:.1f}" r="{tam * (.78 if len(f["numero"]) < 3 else .95):.1f}" fill="{cor["destaque"]}"/>')
             escritos.append(_texto(cx, cy - sobe, f["numero"], tam * .82, "#fff", 700))
         if area and cfg["areas"]:
-            rot = f"{area} m²" + ("" if f["area"] else "*")
+            rot = com_unidade(area) + ("" if f["area"] else "*")
             ta = min(r * 1.75 / (len(rot) * .56), r * .42, 13)
             escritos.append(_texto(cx, cy + r * .58, rot, ta, cor["texto"], 600))
     for f in ativos:
@@ -183,7 +189,7 @@ def svg(proj, edicao=False, original=None):
             escrever(cx, cy + (i - (n - 1) / 2) * tam * 1.15 - (tam * .5 if f["area"] else 0), t, tam, "#fff", 700,
                      halo="#3b5a2a" if f["tipo"] in ("verde", "lazer") else "#4d4d5c")
         if f["area"]:
-            escrever(cx, cy + n * tam * .6 + tam * .35, f"{f['area']} m²", tam * .72, "#fff", 600,
+            escrever(cx, cy + n * tam * .6 + tam * .35, com_unidade(f["area"]), tam * .72, "#fff", 600,
                      halo="#3b5a2a" if f["tipo"] in ("verde", "lazer") else "#4d4d5c")
     for t in proj["textos"]:
         x, y = t["x"] * k + dx, t["y"] * k + dy
@@ -197,7 +203,11 @@ def svg(proj, edicao=False, original=None):
             tam = max(min(t["size"] * k, 11), 6.8)
             if t["oculto"]:
                 marca += ' opacity=".25" text-decoration="line-through"'
-            escritos.append(_texto(x, y, t["t"], tam, cor["texto"], 500, ang, extra=marca))
+            if t.get("desenho") and not t["t"]:  # cota copiada do projeto
+                escritos.append(f'<g{marca}><circle cx="{x:.1f}" cy="{y:.1f}" r="{t["size"] * k:.1f}" fill="#fff" fill-opacity="0"/>'
+                                f'<path transform="translate({dx:.2f} {dy:.2f}) scale({k:.4f})" d="{t["desenho"]}" fill="{cor["texto"]}" fill-rule="evenodd"/></g>')
+            else:
+                escritos.append(_texto(x, y, t["t"], tam, cor["texto"], 500, ang, extra=marca))
         elif t["tipo"] == "rua" and not t["oculto"]:
             escrever(x, y, t["t"], max(min(t["size"] * k * 1.05, 19), 9), "#fff", 700, ang=ang, halo="#55585e", extra=marca)
         elif t["tipo"] == "quadra" and not t["oculto"]:
@@ -223,7 +233,7 @@ def svg(proj, edicao=False, original=None):
         for f in sorted((f for f in proj["faces"] if f["tipo"] != "juntada"), key=lambda f: -geo[f["id"]].area):
             s.append(f'<path class="face" data-id="{f["id"]}" d="{_d(geo[f["id"]])}" fill="#fff" fill-opacity="0" fill-rule="evenodd"/>')
     s.append("</g>")
-    s.append(_painel(proj, cor, k, L - PAINEL - MARGEM * .8))
+    s.append(_faixas(proj, cor, k, LF, AF) if em_pe else _painel(proj, cor, k, L - PAINEL - MARGEM * .8))
     s.append("</svg>")
     return "".join(s)
 
@@ -264,6 +274,91 @@ def _arvores(regiao, sorte, dens, lim):
     return "".join(saida)
 
 
+def _numeros(proj, r):
+    linhas = [("Lotes", str(r["lotes"]))]
+    if r["quadras"]:
+        linhas.append(("Quadras", str(r["quadras"])))
+    if r["menor"]:
+        linhas += [("Menor lote", formatar(r["menor"]) + " m²"), ("Maior lote", formatar(r["maior"]) + " m²")]
+    if r["total"]:
+        linhas.append(("Soma dos lotes", formatar(r["total"]) + " m²"))
+    for f in proj["faces"]:
+        if f["tipo"] in NOMES and f["area"] and len(linhas) < 10:
+            nome = f["nome"] or NOMES[f["tipo"]]
+            nome = nome.capitalize() if len(nome) > 4 else nome
+            linhas.append((nome if len(nome) < 24 else nome[:22] + "…", com_unidade(f["area"])))
+    return linhas
+
+
+def _legenda(proj, r, cor):
+    itens = [("Lotes", cor["lotes"][0])] if r["lotes"] else []
+    itens += [(NOMES[t], CORES[t]) for t in NOMES if any(f["tipo"] == t for f in proj["faces"])]
+    return itens + ([("Ruas", cor["via"])] if r["lotes"] else [])
+
+
+def _observacao(r):
+    obs = "Imagem ilustrativa. Medidas, áreas e numeração conforme o projeto enviado. Consulte o projeto aprovado e o memorial descritivo."
+    return obs + (" * Área calculada pelo desenho, não escrita no projeto." if r["calculadas"] else "")
+
+
+def _escala_e_norte(proj, cor, k, x, y, larg):
+    cfg, s = proj["config"], []
+    if proj["metro"]:
+        por_m = k / proj["metro"]
+        passo = next((v for v in (5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000) if v * por_m > 90), 2000)
+        w = passo * por_m
+        if w < larg * .75:
+            s.append(f'<rect x="{x + 4}" y="{y}" width="{w / 2:.1f}" height="7" fill="{cor["texto"]}"/>'
+                     f'<rect x="{x + 4}" y="{y}" width="{w:.1f}" height="7" fill="none" stroke="{cor["texto"]}" stroke-width="1.2"/>')
+            s.append(_texto(x + 4, y + 20, "0", 13, cor["texto"], ancora="start"))
+            s.append(_texto(x + 4 + w, y + 20, f"{passo} m", 13, cor["texto"]))
+    if cfg["norte"] is not None:
+        nx, ny = x + larg - 40, y + 4
+        s.append(f'<g transform="rotate({cfg["norte"]} {nx} {ny})"><path d="M{nx},{ny - 32}L{nx + 13},{ny + 18}L{nx},{ny + 8}Z" fill="{cor["destaque"]}"/>'
+                 f'<path d="M{nx},{ny - 32}L{nx - 13},{ny + 18}L{nx},{ny + 8}Z" fill="#fff" stroke="{cor["destaque"]}" stroke-width="1.3"/>'
+                 + _texto(nx, ny - 42, "N", 17, cor["destaque"], 700) + "</g>")
+    return "".join(s)
+
+
+def _faixas(proj, cor, k, LF, AF):
+    """Folha em pé: título em cima, dados embaixo."""
+    cfg, r = proj["config"], resumo(proj)
+    larg = LF - MARGEM * 2
+    titulo = cfg["titulo"] or "Loteamento"
+    tam = min(38, (larg - 60) / (len(titulo) * .62))
+    s = [f'<rect x="{MARGEM}" y="{MARGEM}" width="{larg}" height="84" rx="10" fill="{cor["destaque"]}"/>',
+         _texto(MARGEM + 28, MARGEM + (32 if cfg["local"] else 42), titulo, tam, "#fff", 700, ancora="start")]
+    if cfg["local"]:
+        s.append(_texto(MARGEM + 28, MARGEM + 64, cfg["local"], 17, "#fff", ancora="start"))
+    y0 = AF - RODAPE - MARGEM * .4
+    c1, c2, c3 = MARGEM, MARGEM + 440, MARGEM + 790
+    y = y0
+    linhas = _numeros(proj, r)
+    passo = min(29, (RODAPE - 24) / max(len(linhas), 1))
+    for a, b in linhas:
+        s.append(_texto(c1 + 4, y, a, 15, cor["texto"], ancora="start"))
+        s.append(_texto(c1 + 396, y, b, 16, cor["texto"], 700, ancora="end"))
+        s.append(f'<line x1="{c1}" x2="{c1 + 400}" y1="{y + passo / 2:.1f}" y2="{y + passo / 2:.1f}" stroke="#d9d9d2"/>')
+        y += passo
+    s.append(_texto(c2, y0, "Legenda", 18, cor["destaque"], 700, ancora="start"))
+    itens = _legenda(proj, r, cor)
+    for i, (n, c) in enumerate(itens):
+        px, py = c2 + (i % 2) * 150, y0 + 32 + (i // 2) * 28
+        s.append(f'<rect x="{px}" y="{py - 9}" width="26" height="18" rx="4" fill="{c}" stroke="#8a7a5c" stroke-width=".8"/>')
+        s.append(_texto(px + 34, py, n, 14, cor["texto"], ancora="start"))
+    s.append(_escala_e_norte(proj, cor, k, c2 - 4, y0 + 160, 310))
+    contato = [t.strip() for t in cfg["contato"].split("\n") if t.strip()][:4]
+    w3 = LF - MARGEM - c3
+    if contato:
+        s.append(f'<rect x="{c3}" y="{y0 - 16}" width="{w3}" height="{len(contato) * 25 + 22}" rx="10" fill="#f3f2ec"/>')
+        for i, t in enumerate(contato):
+            s.append(_texto(c3 + 18, y0 + 8 + i * 25, t, min(16.5, (w3 - 36) / (len(t) * .58)), cor["texto"], 700 if i == 0 else 400, ancora="start"))
+    notas = _quebrar(_observacao(r), 54)
+    for i, t in enumerate(notas):
+        s.append(_texto(c3, AF - MARGEM - (len(notas) - i) * 15 + 4, t, 11.5, "#6c6f6a", ancora="start"))
+    return "".join(s)
+
+
 def _painel(proj, cor, k, x):
     cfg, r = proj["config"], resumo(proj)
     larg, y, s = PAINEL, MARGEM, []
@@ -279,17 +374,7 @@ def _painel(proj, cor, k, x):
         s.append(_texto(x + 24, ty, cfg["local"], min(16, (larg - 48) / (len(cfg["local"]) * .56)), "#fff", 400, ancora="start"))
     y += alto + 34
 
-    linhas = [("Lotes", str(r["lotes"]))]
-    if r["quadras"]:
-        linhas.append(("Quadras", str(r["quadras"])))
-    if r["menor"]:
-        linhas += [("Menor lote", formatar(r["menor"]) + " m²"), ("Maior lote", formatar(r["maior"]) + " m²")]
-    if r["total"]:
-        linhas.append(("Soma dos lotes", formatar(r["total"]) + " m²"))
-    for f in proj["faces"]:
-        if f["tipo"] in NOMES and f["area"] and len(linhas) < 10:
-            nome = (f["nome"] or NOMES[f["tipo"]]).capitalize()
-            linhas.append((nome if len(nome) < 24 else nome[:22] + "…", f["area"] + " m²"))
+    linhas = _numeros(proj, r)
     for a, b in linhas:
         s.append(_texto(x + 4, y, a, 16, cor["texto"], 400, ancora="start"))
         s.append(_texto(x + larg - 4, y, b, 17, cor["texto"], 700, ancora="end"))
@@ -299,35 +384,17 @@ def _painel(proj, cor, k, x):
     y += 16
     s.append(_texto(x + 4, y, "Legenda", 18, cor["destaque"], 700, ancora="start"))
     y += 32
-    itens = [("Lotes", cor["lotes"][0])] if r["lotes"] else []
-    itens += [(NOMES[t], CORES[t]) for t in NOMES if any(f["tipo"] == t for f in proj["faces"])]
-    if r["lotes"]:
-        itens.append(("Ruas", cor["via"]))
+    itens = _legenda(proj, r, cor)
     for i, (n, c) in enumerate(itens):
         px, py = x + 4 + (i % 2) * larg / 2, y + (i // 2) * 30
         s.append(f'<rect x="{px}" y="{py - 9}" width="26" height="18" rx="4" fill="{c}" stroke="#8a7a5c" stroke-width=".8"/>')
         s.append(_texto(px + 36, py, n, 15, cor["texto"], ancora="start"))
     y += (len(itens) + 1) // 2 * 30 + 34
 
-    if proj["metro"]:
-        por_m = k / proj["metro"]
-        passo = next((v for v in (5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000) if v * por_m > 110), 2000)
-        w = passo * por_m
-        if w < larg * .75:
-            s.append(f'<rect x="{x + 4}" y="{y}" width="{w / 2:.1f}" height="7" fill="{cor["texto"]}"/>'
-                     f'<rect x="{x + 4}" y="{y}" width="{w:.1f}" height="7" fill="none" stroke="{cor["texto"]}" stroke-width="1.2"/>')
-            s.append(_texto(x + 4, y + 20, "0", 13, cor["texto"], ancora="start"))
-            s.append(_texto(x + 4 + w, y + 20, f"{passo} m", 13, cor["texto"]))
-    if cfg["norte"] is not None:
-        nx, ny = x + larg - 40, y + 4
-        s.append(f'<g transform="rotate({cfg["norte"]} {nx} {ny})"><path d="M{nx},{ny - 32}L{nx + 13},{ny + 18}L{nx},{ny + 8}Z" fill="{cor["destaque"]}"/>'
-                 f'<path d="M{nx},{ny - 32}L{nx - 13},{ny + 18}L{nx},{ny + 8}Z" fill="#fff" stroke="{cor["destaque"]}" stroke-width="1.3"/>'
-                 + _texto(nx, ny - 42, "N", 17, cor["destaque"], 700) + "</g>")
+    s.append(_escala_e_norte(proj, cor, k, x, y, larg))
 
     pe = A - MARGEM
-    obs = "Imagem ilustrativa. Medidas, áreas e numeração conforme o projeto enviado. Consulte o projeto aprovado e o memorial descritivo."
-    if r["calculadas"]:
-        obs += " * Área calculada pelo desenho, não escrita no projeto."
+    obs = _observacao(r)
     notas = _quebrar(obs, 58)
     for i, t in enumerate(notas):
         s.append(_texto(x + 4, pe - (len(notas) - i) * 15 + 4, t, 11.5, "#6c6f6a", ancora="start"))
@@ -346,6 +413,7 @@ def tabela(proj):
     cor = PALETAS.get(proj["config"]["paleta"], PALETAS["natural"])
     lotes = sorted((f for f in proj["faces"] if f["tipo"] == "lote"), key=lambda f: [str(type(p)) + str(p).zfill(6) for p in _natural(f)])
     cols, por_col = 4, 36
+    com_quadra = any(f["quadra"] for f in lotes)
     paginas = []
     for ini in range(0, len(lotes), cols * por_col):
         s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {L} {A}" width="{L}" height="{A}" font-family="{FONTE}"><rect width="{L}" height="{A}" fill="#fff"/>',
@@ -354,12 +422,12 @@ def tabela(proj):
         for i, f in enumerate(lotes[ini:ini + cols * por_col]):
             x, y = MARGEM + (i // por_col) * (w + 30), 145 + (i % por_col) * 27
             if i % por_col == 0:
-                for px, t, anc in ((8, "Quadra", "start"), (w * .38, "Lote", "start"), (w - 8, "Área (m²)", "end")):
+                for px, t, anc in ((8, "Quadra" if com_quadra else "", "start"), (w * .38 if com_quadra else 8, "Lote", "start"), (w - 8, "Área (m²)", "end")):
                     s.append(_texto(x + px, 114, t, 15, cor["texto"], 700, ancora=anc))
             if i % 2 == 0:
                 s.append(f'<rect x="{x}" y="{y - 13.5}" width="{w}" height="27" fill="#f3f2ec"/>')
             area = f["area"] or (formatar(f["area_calc"]) + "*" if f["area_calc"] else "—")
-            for px, t, anc in ((8, f["quadra"] or "—", "start"), (w * .38, f["numero"] or "—", "start"), (w - 8, area, "end")):
+            for px, t, anc in ((8, (f["quadra"] or "—") if com_quadra else "", "start"), (w * .38 if com_quadra else 8, f["numero"] or "—", "start"), (w - 8, area, "end")):
                 s.append(_texto(x + px, y, t, 15, cor["texto"], ancora=anc))
         if any(not f["area"] and f["area_calc"] for f in lotes):
             s.append(_texto(MARGEM, A - 24, "* Área calculada pelo desenho, não escrita no projeto.", 13, "#6c6f6a", ancora="start"))

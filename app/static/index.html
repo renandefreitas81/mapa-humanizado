@@ -59,12 +59,12 @@ summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;align-items:
         <div class="par soLote"><label class="campo">Lote<input name="numero" maxlength="8"></label><label class="campo">Quadra<input name="quadra" maxlength="8"></label></div>
         <label class="marca soLote" style="margin:-6px 0 8px"><input type="checkbox" name="toda_quadra">Usar esta quadra em todos os lotes encostados</label>
         <label class="campo soArea">Nome no mapa<input name="nome" maxlength="60"></label>
-        <label class="campo">Área em m²<input name="area" inputmode="decimal" maxlength="16" pattern="(\d[\d.,]*)?"></label>
+        <label class="campo">Área em m²<input name="area" inputmode="decimal" maxlength="16" pattern="(\d[\d.,]*( ha)?)?"></label>
         <p class="nota" id="calcFace"></p>
         <div class="par"><button type="button" id="fecharFace">Cancelar</button><button class="forte">Salvar área</button></div>
         <div class="par" style="margin-top:10px"><button type="button" id="juntar">Juntar com outra área</button><button type="button" id="dividir">Dividir ao meio</button></div>
       </form></section>
-    <section id="secTexto" hidden><h2>Texto do projeto</h2><form id="formTexto"><label class="campo">Medida ou nome da rua<input name="t" maxlength="60" required></label>
+    <section id="secTexto" hidden><h2>Texto do projeto</h2><form id="formTexto"><label class="campo">Medida ou nome da rua<input name="t" maxlength="60"></label>
       <label class="marca"><input type="checkbox" name="mostrar">Mostrar no mapa</label>
       <div class="par"><button type="button" id="fecharTexto">Cancelar</button><button class="forte">Salvar texto</button></div></form></section>
     <section><h2 id="contagem"></h2><p class="nota">Toque em uma área do mapa para corrigir. Toque em uma medida ou nome de rua para corrigir ou esconder.</p><ul id="avisos"></ul></section>
@@ -84,18 +84,20 @@ summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;align-items:
   </aside>
 </div>
 <script>
-const $=s=>document.querySelector(s),L=1684,A=1190;let P=null,sel=null,txt=null,juntando=null,original=false,v={x:0,y:0,k:1},fila=0;
+const $=s=>document.querySelector(s);let L=1684,A=1190,P=null,sel=null,txt=null,juntando=null,original=false,v={x:0,y:0,k:1},fila=0;
 async function api(url,op={}){let r;try{r=await fetch(url,op)}catch{throw Error("Sem conexão com o servidor. Tente de novo.")}
   const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(typeof j.detail=="string"?j.detail:"Não consegui salvar. Confira os campos e tente de novo.");return j}
 const put=(u,b)=>api(`/api/projetos/${P.id}/${u}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined});
 async function mudar(u,b){$("#erroEdit").textContent="";$("#ocupado").hidden=false;fila++;try{P=await put(u,b);await pintar();return true}catch(e){$("#erroEdit").textContent=e.message;$("#erroEdit").scrollIntoView({block:"nearest"});return false}finally{if(!--fila)$("#ocupado").hidden=true}}
 async function enviar(f){if(!f)return;const d=new FormData();d.append("arquivo",f);if($("#pagina").value)d.append("pagina",$("#pagina").value);
-  $("#erroEnvio").textContent="";$("#rotulo").textContent="Lendo a planta… Se for digitalizada, pode levar alguns minutos";$("#arquivo").disabled=true;
-  try{P=await api("/api/projetos",{method:"POST",body:d});location.hash=P.id;await entrar()}catch(e){$("#erroEnvio").textContent=e.message}
-  finally{$("#rotulo").textContent="Escolher planta";$("#arquivo").disabled=false;$("#arquivo").value=""}}
+  $("#erroEnvio").textContent="";$("#rotulo").textContent="Enviando a planta…";$("#arquivo").disabled=true;
+  try{const n=await api("/api/projetos",{method:"POST",body:d});location.hash=n.id;await esperar(n.id)}catch(e){$("#erroEnvio").textContent=e.message}
+  finally{$("#rotulo").textContent="Escolher planta";$("#solta span").textContent="Qualquer PDF, inclusive digitalizado, ou DXF. Até 40 MB";$("#arquivo").disabled=false;$("#arquivo").value=""}}
+async function esperar(id){const t0=Date.now();let falhas=0;for(;;){let p=null;try{p=await api(`/api/projetos/${id}`);falhas=0}catch(e){if(!e.message.startsWith("Sem conexão")||++falhas>40)throw e}
+  if(p&&!p.lendo){P=p;return entrar()}const s=Math.round((Date.now()-t0)/1000);$("#rotulo").textContent=`Lendo a planta… ${s>=60?Math.floor(s/60)+" min ":""}${s%60} s`;$("#solta span").textContent="Planta em imagem pode levar alguns minutos";await new Promise(r=>setTimeout(r,s<8?800:2500))}}
 async function entrar(){$("#envio").hidden=true;$("#editor").hidden=false;original=false;$("#vista").textContent="Ver original";$("#vista").hidden=!P.tem_original;fechar();const c=$("#formConfig");for(const e of c.elements)if(e.name)e.type=="checkbox"?e.checked=P.config[e.name]:e.value=P.config[e.name]??"";
   $("#bPdf").href=`/api/projetos/${P.id}/mapa.pdf`;$("#bPng").href=`/api/projetos/${P.id}/mapa.png`;await pintar();tudo()}
-async function pintar(){const r=await fetch(`/api/projetos/${P.id}/mapa.svg?edicao=true&original=${original}`);if(!r.ok)throw Error("Não consegui desenhar o mapa.");$("#mapa").innerHTML=await r.text();marcar();
+async function pintar(){const r=await fetch(`/api/projetos/${P.id}/mapa.svg?edicao=true&original=${original}`);if(!r.ok)throw Error("Não consegui desenhar o mapa.");$("#mapa").innerHTML=await r.text();const vb=$("#mapa svg").viewBox.baseVal;L=vb.width;A=vb.height;marcar();
   const q=P.resumo;$("#contagem").textContent=`${q.lotes} ${q.lotes==1?"lote":"lotes"}${q.quadras?` em ${q.quadras} ${q.quadras==1?"quadra":"quadras"}`:""}`;
   $("#avisos").replaceChildren(...P.avisos.map(a=>{const li=document.createElement("li"),b=document.createElement("button");b.type="button";b.textContent=a.texto;b.disabled=a.id==null;b.onclick=()=>abrirFace(a.id,true);li.append(b);return li}));
   if(!P.avisos.length)$("#avisos").innerHTML='<p class="ok">Nenhuma diferença encontrada. Compare com o projeto antes de divulgar.</p>';
@@ -109,7 +111,7 @@ function abrirFace(id,ir){const f=P.faces[id];if(!f)return;fecharTexto();sel=id;
   if(ir){const b=$(`.face[data-id="${id}"]`).getBBox(),p=$("#palco");v.k=Math.min(3,p.clientWidth/(b.width*5));v.x=p.clientWidth/2-(b.x+b.width/2)*v.k;v.y=p.clientHeight/2-(b.y+b.height/2)*v.k;mover()}}
 function fechar(){sel=null;juntando=null;$("#juntar").textContent="Juntar com outra área";$("#secFace").hidden=true;fecharTexto();marcar()}
 function fecharTexto(){txt=null;$("#secTexto").hidden=true}
-function abrirTexto(id){const t=P.textos.find(t=>t.id==id);if(!t)return;fechar();txt=id;$("#formTexto").t.value=t.t;$("#formTexto").mostrar.checked=!t.oculto||t.duvida;$("#secTexto").hidden=false;$("aside").scrollTop=0}
+function abrirTexto(id){const t=P.textos.find(t=>t.id==id);if(!t)return;fechar();txt=id;$("#formTexto").t.value=t.t;$("#formTexto").t.placeholder=t.copiada?"Copiada do original. Digite para trocar":"";$("#formTexto").mostrar.checked=!t.oculto||t.duvida;$("#secTexto").hidden=false;$("aside").scrollTop=0}
 $("#fecharTexto").onclick=fecharTexto;$("#formTexto").onsubmit=async e=>{e.preventDefault();if(await mudar(`textos/${txt}`,{t:e.target.t.value,oculto:!e.target.mostrar.checked}))fecharTexto()};
 $("#juntar").onclick=()=>{juntando=juntando==null?sel:null;$("#juntar").textContent=juntando==null?"Juntar com outra área":"Toque na outra área do mapa (ou aqui para cancelar)"};
 $("#dividir").onclick=async()=>{const a=sel;if(await mudar(`faces/${a}/dividir`)){fechar();abrirFace(a)}};
@@ -138,7 +140,7 @@ for(const b of["#bPdf","#bPng"])$(b).onclick=async e=>{if(!espera)return;e.preve
 $("#formEstilos").onsubmit=e=>{e.preventDefault();const n=[...e.target.querySelectorAll("input:checked")].map(i=>i.value);if(!n.length){$("#erroEdit").textContent="Escolha pelo menos uma linha.";return}fechar();mudar("estilos",{nomes:n})};
 $("#novo").onclick=()=>{location.hash="";$("#editor").hidden=true;$("#envio").hidden=false};
 $("#arquivo").onchange=e=>enviar(e.target.files[0]);const S=$("#solta");S.ondragover=e=>{e.preventDefault();S.classList.add("sobre")};S.ondragleave=()=>S.classList.remove("sobre");S.ondrop=e=>{e.preventDefault();S.classList.remove("sobre");enviar(e.dataTransfer.files[0])};
-if(/^#[0-9a-f]{32}$/.test(location.hash))api(`/api/projetos/${location.hash.slice(1)}`).then(p=>{P=p;return entrar()}).catch(e=>{location.hash="";$("#erroEnvio").textContent=e.message});
+if(/^#[0-9a-f]{32}$/.test(location.hash))esperar(location.hash.slice(1)).catch(e=>{location.hash="";$("#rotulo").textContent="Escolher planta";$("#erroEnvio").textContent=e.message});
 </script>
 </body>
 </html>
