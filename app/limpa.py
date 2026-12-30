@@ -353,10 +353,10 @@ def cotas_desenhadas(rgb, cam, retos, polis, escala):
     from shapely import STRtree
     from shapely.geometry import Point
     # letra solta fica intacta; só a que encosta na divisa é separada dela e emendada
-    n, rot, st, _ = cv2.connectedComponentsWithStats(cam["preto"], connectivity=8)
-    solta = np.maximum(st[:, 2], st[:, 3]) < 32 * escala
+    _, rot0, st0, ce0 = cv2.connectedComponentsWithStats(cam["preto"], connectivity=8)
+    solta = np.maximum(st0[:, 2], st0[:, 3]) < 32 * escala
     solta[0] = False
-    soltas = solta[rot]
+    soltas = solta[rot0]
     divisa = np.zeros_like(cam["preto"])
     for p in polis:
         cv2.polylines(divisa, [np.int32(np.round(p.exterior.coords))], True, 1, max(3, round(4 * escala)))
@@ -390,28 +390,35 @@ def cotas_desenhadas(rgb, cam, retos, polis, escala):
     grupos = {}
     for i in range(len(letras)):
         grupos.setdefault(raiz(i), []).append(i)
-    saida = []
-    for g in grupos.values():
-        q = pts[g]
-        c = q.mean(0)
-        if not 2 <= len(g) <= 11:
-            continue
-        _, _, vt = np.linalg.svd(q - c, full_matrices=False)
-        ao, at = (q - c) @ vt[0], (q - c) @ vt[1]
-        alt = float(np.percentile(tam[[letras[i] for i in g]], 75))  # altura do algarismo neste texto
-        if np.ptp(at) > alt * 1.2 or not alt * 1.2 < np.ptp(ao) < alt * 9:
-            continue
+    def copiar(eixo, d, nrm, u0, u1, alt):
         # copia tudo que é preto na faixa do texto, até o trecho de divisa embaixo dele: separar letra de linha
         # poderia comer um algarismo e trocar 18,75 por 8,75
-        d, nrm = vt[0], vt[1]
-        meio = c + d * (ao.max() + ao.min()) / 2 + nrm * float(np.median(at))
-        ml, mh = np.ptp(ao) / 2 + alt * 1.15, alt * .78
+        pontas = []
+        for sinal, fim in ((-1, u0), (1, u1)):
+            # algarismo colado na divisa não foi contado: avança enquanto houver tinta de letra logo adiante
+            ate = fim + sinal * alt * .55
+            for _ in range(7):
+                u = ate + sinal * np.arange(0, alt * .8, .7)
+                v = np.arange(-alt * .5, alt * .5, .7)
+                px = eixo + d * u[:, None, None] + nrm * v[None, :, None]
+                xi, yi = np.clip(px[..., 0].round().astype(int), 0, rot.shape[1] - 1), np.clip(px[..., 1].round().astype(int), 0, rot.shape[0] - 1)
+                if (base[yi, xi] > 0).sum() < alt * .9:
+                    break
+                ate += sinal * alt * .6
+            pontas.append(ate + sinal * alt * .45)
+        meio = eixo + d * (pontas[0] + pontas[1]) / 2
+        ml, mh = (pontas[1] - pontas[0]) / 2, alt * .78
         cantos = np.array([meio + d * u * ml + nrm * v * mh for u, v in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
         x0, y0 = np.floor(cantos.min(0)).astype(int) - 2
         x1, y1 = np.ceil(cantos.max(0)).astype(int) + 3
         if x0 < 0 or y0 < 0 or x1 >= rot.shape[1] or y1 >= rot.shape[0]:
-            continue
-        m = np.where(cam["preto"][y0:y1, x0:x1] > 0, np.maximum(cinza[y0:y1, x0:x1], 110), 0).astype(np.uint8)
+            return None
+        # algarismo de outro texto (a metragem do lote) que só esbarra na faixa fica de fora
+        meus = cam["preto"][y0:y1, x0:x1].copy()
+        for i in np.unique(rot0[y0:y1, x0:x1][meus > 0]):
+            if solta[i] and max(st0[i, 2], st0[i, 3]) > alt * .5 and abs((ce0[i] - meio) @ nrm) > alt * .6:
+                meus[rot0[y0:y1, x0:x1] == i] = 0
+        m = np.where(meus > 0, np.maximum(cinza[y0:y1, x0:x1], 110), 0).astype(np.uint8)
         borda = cv2.dilate((m > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         m = np.where((m == 0) & borda, np.minimum(cinza[y0:y1, x0:x1], 70), m).astype(np.uint8)
         m = cv2.resize(m, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
@@ -423,10 +430,63 @@ def cotas_desenhadas(rgb, cam, retos, polis, escala):
             k = cv2.approxPolyDP(k, .7, True)[:, 0, :]
             if len(k) > 2:
                 tracos.append([[round((float(a) + .5) / 4 - .5 + int(x0), 2), round((float(b) + .5) / 4 - .5 + int(y0), 2)] for a, b in k])
-        saida.append(dict(x=float(c[0]), y=float(c[1]), ang=_de_pe(math.degrees(math.atan2(vt[0][1], vt[0][0]))), size=alt * 1.05, tracos=tracos))
+        return dict(x=float(meio[0]), y=float(meio[1]), ang=_de_pe(math.degrees(math.atan2(d[1], d[0]))), size=alt * 1.05, tracos=tracos, meia=ml)
+
+    saida = []
+    for g in grupos.values():
+        q = pts[g]
+        c = q.mean(0)
+        if not 2 <= len(g) <= 11:
+            continue
+        for _ in range(3):  # letra de outro texto que entrou no grupo fica fora da linha: tira e ajusta de novo
+            _, _, vt = np.linalg.svd(q - c, full_matrices=False)
+            fora = np.abs((q - c) @ vt[1] - np.median((q - c) @ vt[1]))
+            if len(q) < 5 or fora.max() < np.median(tam[[letras[i] for i in g]]) * .42:
+                break
+            pior = int(fora.argmax())
+            g = g[:pior] + g[pior + 1:]
+            q = pts[g]
+            c = q.mean(0)
+        ao, at = (q - c) @ vt[0], (q - c) @ vt[1]
+        alt = float(np.percentile(tam[[letras[i] for i in g]], 75))  # altura do algarismo neste texto
+        if np.ptp(at) > alt * 1.2 or not alt * 1.2 < np.ptp(ao) < alt * 9:
+            continue
+        t = copiar(c + vt[1] * float(np.median(at)), vt[0], vt[1], ao.min(), ao.max(), alt)
+        # cota fica encostada na divisa; mais longe que isso é pedaço da metragem
+        if t and min(polis[k].exterior.distance(Point(t["x"], t["y"])) for k in range(len(polis))) < alt * 1.35:
+            saida.append(t)
     if saida:  # metragem que passa por cima da divisa é maior que as cotas e fica deitada
         comum = float(np.median([t["size"] for t in saida]))
         saida = [t for t in saida if t["size"] < comum * 1.6 and not (abs(t["ang"]) < 3 and t["size"] > comum * 1.18)]
+    if len(saida) < 6:
+        return saida
+    # cota tão grudada na divisa que nenhuma letra ficou solta: olha o meio de cada lado que ficou sem cota
+    alt = float(np.median([t["size"] for t in saida])) / 1.05
+    linha = cv2.dilate(retos | divisa, np.ones((3, 3), np.uint8))
+    letra = (cam["preto"] > 0) & (linha == 0)
+    H, W = letra.shape
+    for p in polis:
+        cs = np.array(p.exterior.coords)
+        for a, b in zip(cs, cs[1:]):
+            comp = float(np.hypot(*(b - a)))
+            if comp < alt * 6:
+                continue
+            m, d = (a + b) / 2, (b - a) / comp
+            nrm = np.array([-d[1], d[0]])
+            if any(abs((t["x"] - m[0]) * d[0] + (t["y"] - m[1]) * d[1]) < t["meia"] + alt * 2
+                   and abs((t["x"] - m[0]) * nrm[0] + (t["y"] - m[1]) * nrm[1]) < alt * 1.8 for t in saida):
+                continue
+            u, v = np.arange(-alt * 3, alt * 3, 1), np.arange(alt * .3, alt * 1.25, 1)
+            for lado in (-1, 1):
+                px = m + d * u[:, None, None] + nrm * lado * v[None, :, None]
+                xi, yi = np.clip(px[..., 0].round().astype(int), 0, W - 1), np.clip(px[..., 1].round().astype(int), 0, H - 1)
+                tinta = letra[yi, xi]
+                # texto ocupa quase toda a extensão; um traço que cruza ocupa só um ponto
+                if tinta.any(1).mean() > .5:
+                    t = copiar(m + nrm * lado * alt * .72, d, nrm, -alt * 2.6, alt * 2.6, alt)
+                    if t:
+                        saida.append(t)
+                    break
     return saida
 
 
